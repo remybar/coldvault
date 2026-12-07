@@ -142,11 +142,22 @@ class Tree:
         with self.open(relative) as stream:
             return stream.read()
 
-    def walk(self, *, skip_metadata: bool = False) -> Iterator[tuple[str, os.stat_result]]:
+    def walk(
+        self,
+        *,
+        skip_metadata: bool = False,
+        only_roots: set[str] | None = None,
+        skip_roots: set[str] | None = None,
+    ) -> Iterator[tuple[str, os.stat_result]]:
         def visit(base, prefix):
             with os.scandir(base) as listing:
                 names = sorted(entry.name for entry in listing)
             for name in names:
+                if not prefix and (
+                    (only_roots is not None and name not in only_roots)
+                    or (skip_roots is not None and name in skip_roots)
+                ):
+                    continue
                 if not prefix and skip_metadata and name == ".coldvault":
                     continue
                 relative = f"{prefix}/{name}" if prefix else name
@@ -227,6 +238,32 @@ class Tree:
         self.publish(temporary, relative)
         if self.read(relative) != data:
             raise ColdVaultError(f"Métadonnées publiées non conformes : {relative}")
+
+    def replace_current(self, data: bytes, expected: bytes | None) -> None:
+        """Seul fichier remplaçable : le pointeur manifeste, sous verrou de support.
+
+        Son historique immuable doit déjà être publié par l'appelant.
+        Aucun contenu archivé ne passe par cette méthode.
+        """
+        relative = "Manifestes/manifeste.json"
+        self.check_root()
+        current = self.read(relative) if self.exists(relative) else None
+        if current != expected:
+            raise ColdVaultError("Le manifeste courant a changé ; recharger l'archive")
+        temporary = f"Manifestes/.cv-{uuid.uuid4().hex}.part"
+        with self.open(temporary, exclusive=True) as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if self.read(temporary) != data:
+            raise ColdVaultError("Manifeste temporaire non conforme")
+        self.check_root()
+        with self.parent(temporary) as (source_fd, source):
+            with self.parent(relative) as (target_fd, target):
+                os.replace(source, target, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+        self.sync_parent(relative)
+        if self.read(relative) != data:
+            raise ColdVaultError("Manifeste courant non conforme après publication")
 
 
 def hash_file(

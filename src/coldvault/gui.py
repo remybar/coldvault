@@ -10,55 +10,43 @@ from pathlib import Path
 from PySide6.QtCore import (
     QCoreApplication,
     QEvent,
+    QLibraryInfo,
     QStandardPaths,
+    QStorageInfo,
     Qt,
     QThread,
     QTimer,
+    QTranslator,
     Signal,
     Slot,
 )
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
-    QWizard,
-    QWizardPage,
 )
 
+from . import archive
+from .browsers import FileBrowser, ImportWizard
 from .control import Control, Progress
-from .engine import (
-    copy_archive,
-    create_manifest,
-    ensure_export_outside_sources,
-    export_new,
-    initialize_media,
-    load_manifest,
-    plan_copy,
-    record_report,
-    source_comparison,
-    update_summary,
-    verify,
-)
-from .errors import Cancelled, ColdVaultError, UnsafePath
-from .manifest import json_bytes, utc_now
+from .errors import Cancelled, ColdVaultError
+from .io import Tree, signature
+from .manifest import DEFAULT_CATEGORIES, json_bytes, strict_json, validate_categories
 
 
 def volume(size: int) -> str:
@@ -99,6 +87,28 @@ class Catalog:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, self.path)  # Cache local modifiable, jamais du contenu archivé.
+
+    def load_categories(self):
+        path = self.directory / "preferences.json"
+        if not path.exists():
+            return DEFAULT_CATEGORIES
+        value = strict_json(path.read_bytes())
+        if not isinstance(value, dict) or not isinstance(value.get("categories"), list):
+            raise ColdVaultError("Préférences de catégories invalides")
+        categories = tuple(value["categories"])
+        validate_categories(categories)
+        return categories
+
+    def save_categories(self, categories):
+        validate_categories(tuple(categories))
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / "preferences.json"
+        temporary = self.directory / f"preferences-{uuid.uuid4().hex}.tmp"
+        with temporary.open("xb") as stream:
+            stream.write(json_bytes({"categories": categories}))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
 
 
 class Worker(QThread):
@@ -212,182 +222,6 @@ class JobDialog(QDialog):
             event.accept()
 
 
-class SourcesPage(QWizardPage):
-    def __init__(self, sources=None, *, optional=False):
-        super().__init__()
-        self.setTitle("Dossiers sources")
-        self.setSubTitle(
-            "Chaque dossier reçoit un nom logique stable, conservé dans les manifestes."
-        )
-        self.optional = optional
-        layout = QVBoxLayout(self)
-        self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Nom logique", "Dossier source"])
-        self.table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.table)
-        buttons = QHBoxLayout()
-        add = QPushButton("Ajouter un dossier…")
-        add.clicked.connect(self.add_folder)
-        remove = QPushButton("Retirer la sélection")
-        remove.clicked.connect(self.remove_rows)
-        buttons.addWidget(add)
-        buttons.addWidget(remove)
-        layout.addLayout(buttons)
-        layout.addWidget(
-            plain(
-                "Aucune écriture dans ces dossiers. Fermez les applications qui "
-                "pourraient modifier les fichiers pendant l'opération."
-            )
-        )
-        self.table.itemChanged.connect(lambda *_: self.completeChanged.emit())
-        for alias, path in (sources or {}).items():
-            self.add_row(alias, path)
-
-    def add_row(self, alias, path):
-        row = self.table.rowCount()
-        self.table.insertRow(row)
-        self.table.setItem(row, 0, QTableWidgetItem(alias))
-        self.table.setItem(row, 1, QTableWidgetItem(str(path)))
-        self.completeChanged.emit()
-
-    def add_folder(self):
-        path = QFileDialog.getExistingDirectory(self, "Dossier source")
-        if not path:
-            return
-        alias, ok = QInputDialog.getText(
-            self, "Nom logique", "Nom stable de cette source :", text=Path(path).name
-        )
-        if ok and alias.strip():
-            self.add_row(alias.strip(), path)
-
-    def remove_rows(self):
-        for row in sorted({item.row() for item in self.table.selectedItems()}, reverse=True):
-            self.table.removeRow(row)
-        self.completeChanged.emit()
-
-    def values(self):
-        pairs = [
-            (self.table.item(i, 0).text().strip(), self.table.item(i, 1).text())
-            for i in range(self.table.rowCount())
-        ]
-        if len({alias for alias, _ in pairs}) != len(pairs):
-            raise ColdVaultError("Les noms logiques doivent être uniques")
-        return dict(pairs)
-
-    def isComplete(self):
-        return (self.optional or self.table.rowCount() > 0) and all(
-            self.table.item(i, j) is not None and bool(self.table.item(i, j).text().strip())
-            for i in range(self.table.rowCount())
-            for j in (0, 1)
-        )
-
-
-class PrepareWizard(QWizard):
-    def __init__(self, parent, record=None, *, copy_only=False):
-        super().__init__(parent)
-        self.setWindowTitle("Sources de la copie" if copy_only else "Préparer une génération")
-        self.resize(720, 440)
-        self.setButtonText(QWizard.WizardButton.NextButton, "Suivant")
-        self.setButtonText(QWizard.WizardButton.BackButton, "Précédent")
-        self.setButtonText(QWizard.WizardButton.CancelButton, "Annuler")
-        self.setButtonText(
-            QWizard.WizardButton.FinishButton, "Préparer" if not copy_only else "Continuer"
-        )
-        self.sources = SourcesPage((record or {}).get("sources"), optional=copy_only)
-        self.addPage(self.sources)
-        self.name = QLineEdit((record or {}).get("name", "Famille"))
-        self.output = QLineEdit()
-        if not copy_only:
-            page = QWizardPage()
-            page.setTitle("Manifeste indépendant")
-            page.setSubTitle("Cette étape prépare la référence ; aucun HDD n'est encore validé.")
-            layout = QFormLayout(page)
-            layout.addRow("Nom de l'archive", self.name)
-            choose = QPushButton("Choisir un nouveau fichier…")
-            choose.clicked.connect(self.choose_output)
-            layout.addRow("Exporter le manifeste", self.output)
-            layout.addRow(choose)
-            page.registerField("name*", self.name)
-            page.registerField("output*", self.output)
-            self.addPage(page)
-
-    def choose_output(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Nouveau manifeste JSON", filter="JSON (*.json)"
-        )
-        if path:
-            self.output.setText(path)
-
-
-class MediaDialog(QDialog):
-    def __init__(self, parent, record, *, verifying=False):
-        super().__init__(parent)
-        self.setWindowTitle("Vérifier un disque" if verifying else "Choisir le support")
-        self.resize(660, 300)
-        self.media = record.get("media", [])
-        layout = QFormLayout(self)
-        self.choice = QComboBox()
-        self.choice.addItem(
-            "Autre support, lecture seule" if verifying else "Initialiser un support vide"
-        )
-        for item in self.media:
-            self.choice.addItem(f"{item['label']} · {item['media_id']}")
-        self.destination = QLineEdit()
-        self.label = QLineEdit("Nouvelle copie")
-        self.expected = QLineEdit()
-        self.expected.setReadOnly(True)
-        browse = QPushButton("Choisir le dossier d'archive sur le disque…")
-        browse.clicked.connect(self.browse)
-        layout.addRow("Support connu", self.choice)
-        layout.addRow("Dossier d'archive", self.destination)
-        layout.addRow(browse)
-        layout.addRow("Nom du support", self.label)
-        layout.addRow("Identifiant attendu", self.expected)
-        self.reconnected = QCheckBox(
-            "J'ai éjecté, débranché puis rebranché ce disque avant ce contrôle"
-        )
-        self.record_report = QCheckBox("Enregistrer également le rapport sur le support identifié")
-        if verifying:
-            layout.addRow(self.reconnected)
-            layout.addRow(self.record_report)
-        else:
-            layout.addRow(
-                plain(
-                    "Un nouveau support exige un dossier vide dédié. L'identifiant est "
-                    "logique : le nom du volume ou sa lettre ne suffit pas."
-                )
-            )
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addRow(buttons)
-        self.choice.currentIndexChanged.connect(self.select_media)
-        if self.media:
-            self.choice.setCurrentIndex(1)
-
-    def select_media(self, index):
-        item = self.media[index - 1] if index else {}
-        self.destination.setText(item.get("destination", ""))
-        self.label.setText(item.get("label", "Nouvelle copie"))
-        self.label.setReadOnly(bool(index))
-        self.expected.setText(item.get("media_id", ""))
-
-    def browse(self):
-        path = QFileDialog.getExistingDirectory(self, "Dossier d'archive dédié sur le support")
-        if path:
-            self.destination.setText(path)
-
-    def accept(self):
-        if not self.destination.text().strip():
-            QMessageBox.warning(
-                self, "Dossier requis", "Sélectionnez le dossier d'archive du disque."
-            )
-            return
-        super().accept()
-
-
 class PlanDialog(QDialog):
     def __init__(self, parent, plan):
         super().__init__(parent)
@@ -456,417 +290,698 @@ class PlanDialog(QDialog):
         )
 
 
+class CategoriesDialog(QDialog):
+    def __init__(self, parent, categories, *, required=()):
+        super().__init__(parent)
+        self.required = tuple(required)
+        self.setWindowTitle("Catégories de l'archive")
+        self.resize(430, 340)
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            plain("Un nom par ligne. Chaque catégorie devient un dossier dans Archives.")
+        )
+        if required:
+            layout.addWidget(
+                plain("Les catégories déjà créées sont conservées. Vous pouvez en ajouter.")
+            )
+        self.names = QPlainTextEdit("\n".join(categories))
+        layout.addWidget(self.names)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def values(self):
+        return tuple(line.strip() for line in self.names.toPlainText().splitlines() if line.strip())
+
+    def accept(self):
+        try:
+            validate_categories(self.values())
+            if not set(self.required).issubset(self.values()):
+                raise ColdVaultError("Conservez les noms des catégories existantes.")
+        except ColdVaultError as exc:
+            QMessageBox.warning(self, "Catégories invalides", str(exc))
+            return
+        super().accept()
+
+
+def volume_name(destination):
+    path = Path(destination).resolve()
+    storage = QStorageInfo(str(path))
+    if storage.isValid() and Path(storage.rootPath()).resolve() == path:
+        return storage.name() or storage.displayName() or path.name or str(path)
+    return path.name
+
+
+class NewArchiveDialog(QDialog):
+    def __init__(self, parent, categories):
+        super().__init__(parent)
+        self.categories = tuple(categories)
+        self.setWindowTitle("Nouvelle archive")
+        self.resize(620, 280)
+        layout = QVBoxLayout(self)
+        layout.addWidget(plain("Choisissez un disque ou un dossier vide pour votre archive."))
+        row = QHBoxLayout()
+        self.destination = QLineEdit()
+        self.destination.setReadOnly(True)
+        self.destination.setPlaceholderText("Aucune destination sélectionnée")
+        self.destination.textChanged.connect(self.update_summary)
+        row.addWidget(self.destination, 1)
+        browse = QPushButton("Choisir…")
+        browse.clicked.connect(self.browse)
+        row.addWidget(browse)
+        layout.addLayout(row)
+        self.summary = plain("")
+        layout.addWidget(self.summary)
+        categories_button = QPushButton("Configurer les catégories…")
+        categories_button.clicked.connect(self.configure)
+        layout.addWidget(categories_button)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.create = buttons.addButton("Créer l'archive", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.create.setEnabled(False)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.update_summary()
+
+    def browse(self):
+        path = QFileDialog.getExistingDirectory(self, "Disque ou dossier de destination")
+        if path:
+            self.destination.setText(path)
+
+    def update_summary(self):
+        name = volume_name(self.destination.text()) if self.destination.text() else "—"
+        self.summary.setText(f"Disque : {name}\nCatégories : " + ", ".join(self.categories))
+        if hasattr(self, "create"):
+            self.create.setEnabled(bool(self.destination.text()))
+
+    def configure(self):
+        dialog = CategoriesDialog(self, self.categories)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.categories = dialog.values()
+            self.update_summary()
+
+
+class ReportDialog(QDialog):
+    def __init__(self, parent, report):
+        super().__init__(parent)
+        self.setWindowTitle("Archive conforme" if report.ok else "Différences détectées")
+        self.resize(820, 500)
+        layout = QVBoxLayout(self)
+        verified = sum(r.status == "verified" for r in report.results)
+        layout.addWidget(
+            plain(
+                f"{verified} fichiers vérifiés · "
+                f"{len(report.results) - verified} différences ou erreurs\n"
+                "Le rapport est conservé dans le dossier Rapports du disque."
+            )
+        )
+        table = QTableWidget(len(report.results), 3)
+        table.setHorizontalHeaderLabels(["Fichier", "Résultat", "Détail"])
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        labels = {
+            "verified": "Vérifié",
+            "missing": "Manquant",
+            "hash_mismatch": "Contenu altéré",
+            "size_mismatch": "Taille différente",
+            "extra": "Non référencé",
+            "temporary": "Temporaire",
+            "io_error": "Illisible",
+            "not_verified": "Non vérifié",
+        }
+        for row, item in enumerate(report.results):
+            for col, value in enumerate(
+                (
+                    item.path.removeprefix("Archives/"),
+                    labels.get(item.status, item.status),
+                    item.detail,
+                )
+            ):
+                table.setItem(row, col, QTableWidgetItem(value))
+        table.setColumnWidth(0, 400)
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 class Window(QMainWindow):
-    def __init__(self, catalog: Catalog):
+    def __init__(self, catalog):
         super().__init__()
-        self.catalog = catalog
-        self.records = []
-        self.setWindowTitle("ColdVault — Mes archives")
-        self.resize(920, 620)
+        self.catalog, self.records = catalog, []
+        self.busy, self.discovery = False, None
+        self.revision = 0
+        self.setWindowTitle("ColdVault")
+        self.resize(980, 720)
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
-        title = plain("ColdVault · Mes archives")
-        title.setStyleSheet("font-size: 24px; font-weight: 600; padding: 12px 0;")
-        layout.addWidget(title)
-        layout.addWidget(plain("Archives portables · SHA-256 · Plusieurs copies indépendantes"))
-        self.list = QListWidget()
-        self.list.setSpacing(8)
-        self.list.currentRowChanged.connect(self.show_details)
-        layout.addWidget(self.list, 2)
-        self.details = QTextEdit()
-        self.details.setReadOnly(True)
-        layout.addWidget(self.details, 1)
-        buttons = QHBoxLayout()
-        for index, (label, action) in enumerate(
-            (
-                ("Créer une archive", lambda: self.prepare()),
-                ("Ouvrir un manifeste", self.import_manifest),
-                ("Copier sur un disque", self.copy),
-                ("Vérifier un disque", self.check),
-                ("Mettre à jour", lambda: self.prepare(update=True)),
-                ("Exporter", self.export),
-            )
+        header = QHBoxLayout()
+        title = plain("ColdVault")
+        title.setStyleSheet("font-size: 26px; font-weight: 600; padding: 8px 0;")
+        header.addWidget(title, 1)
+        self.actions = []
+        for label, action in (
+            ("Nouvelle archive", self.initialize_progressive),
+            ("Ajouter des fichiers", self.add_files),
+            ("Vérifier l'archive", self.check_progressive),
         ):
-            if index == 3:
-                layout.addLayout(buttons)
-                buttons = QHBoxLayout()
             button = QPushButton(label)
             button.clicked.connect(action)
-            buttons.addWidget(button)
-        layout.addLayout(buttons)
-        self.statusBar().showMessage(
-            "Les états affichés sont ceux des derniers rapports, sans contrôle actuel."
+            header.addWidget(button)
+            self.actions.append(button)
+        layout.addLayout(header)
+        layout.addWidget(plain("Mes disques d'archive"))
+        self.list = QListWidget()
+        self.list.setMaximumHeight(130)
+        self.list.setSpacing(6)
+        self.list.currentRowChanged.connect(self.show_volume)
+        layout.addWidget(self.list)
+        content_header = QHBoxLayout()
+        content_header.addWidget(plain("Contenu de l'archive"), 1)
+        self.categories_button = QPushButton("Catégories…")
+        self.categories_button.clicked.connect(self.configure_selected_categories)
+        content_header.addWidget(self.categories_button)
+        layout.addLayout(content_header)
+        self.browser = FileBrowser(navigation=False)
+        layout.addWidget(self.browser, 1)
+        self.state = plain(
+            "Créez une archive pour commencer. Les disques connus sont retrouvés automatiquement."
         )
+        layout.addWidget(self.state)
+        menu = self.menuBar().addMenu("Archive")
+        self.replication_action = menu.addAction("Créer / actualiser une copie…")
+        self.replication_action.triggered.connect(self.replicate_progressive)
+        self.refresh()
+        self.timer = QTimer(self)
+        self.timer.setInterval(5000)
+        self.timer.timeout.connect(self.discover)
 
     def task(self, title, job):
+        self.revision += 1
+        self.busy = True
         try:
             return JobDialog(self, title, job).execute()
         except Cancelled:
             QMessageBox.information(
                 self,
                 "Opération interrompue",
-                "Aucune validation déduite. "
-                "Une copie interrompue peut être reprise après examen du plan.",
+                "La dernière référence est conservée. Relancez l'action pour reprendre.",
             )
         except Exception as exc:
             QMessageBox.critical(self, "Opération non terminée", str(exc))
+        finally:
+            self.busy = False
         return None
 
+    @staticmethod
+    def flatten(records):
+        """L'ancien catalogue groupait les supports ; l'écran liste maintenant les disques."""
+        rows = []
+        for record in records:
+            if "media" in record:
+                for medium in record["media"]:
+                    rows.append(
+                        {
+                            **{k: v for k, v in record.items() if k != "media"},
+                            **medium,
+                            "name": medium["label"],
+                            "connected": False,
+                        }
+                    )
+            elif "media_id" in record:
+                rows.append({**record, "connected": False})
+        return rows
+
+    @staticmethod
+    def metadata_stamp(tree):
+        reports = signature(tree.stat("Rapports")) if tree.exists("Rapports") else (0,) * 5
+        jobs = signature(tree.stat(archive.JOBS)) if tree.exists(archive.JOBS) else (0,) * 5
+        return list(signature(tree.stat(archive.CURRENT))) + list(reports) + list(jobs)
+
+    @staticmethod
+    def disk_record(destination, expected_id=None):
+        with Tree(destination) as tree:
+            manifest = archive.current_manifest(tree)
+            media = archive.read_media(tree, manifest, expected_id)
+            stamp = Window.metadata_stamp(tree)
+        status = archive.archive_status(destination, media["media_id"])
+        return {
+            "name": volume_name(destination),
+            "destination": str(Path(destination).resolve()),
+            "archive_id": manifest.archive_id,
+            "media_id": media["media_id"],
+            "manifest": str(Path(destination) / archive.CURRENT),
+            "manifest_sha256": manifest.digest,
+            "generation": manifest.generation,
+            "total_files": manifest.total_files,
+            "total_bytes": manifest.total_bytes,
+            "categories": manifest.archive_categories,
+            "state": status["state"],
+            "last_check": status["last_full_check"],
+            "pending": status["pending"],
+            "connected": True,
+            "metadata_stamp": stamp,
+            "identity": media,
+        }
+
+    @classmethod
+    def scan(cls, records, control):
+        roots = {r["destination"] for r in records}
+        roots.update(v.rootPath() for v in QStorageInfo.mountedVolumes() if v.isReady())
+        by_id = {r["media_id"]: {**r, "connected": False} for r in records}
+        by_root = {str(Path(r["destination"]).resolve()): r for r in records}
+        seen = {}
+        for root in sorted(roots):
+            control.checkpoint()
+            try:
+                with Tree(root) as tree:
+                    if not tree.exists(archive.CURRENT):
+                        continue
+                    cached = by_root.get(str(tree.root))
+                    unchanged = bool(
+                        cached
+                        and cached.get("identity")
+                        and cls.metadata_stamp(tree) == cached.get("metadata_stamp")
+                        and tree.read(archive.MARKER) == json_bytes(cached["identity"])
+                    )
+                # Ces métadonnées évitent de recharger un gros manifeste toutes les 5 s.
+                # Elles ne constituent jamais une nouvelle preuve d'intégrité des données.
+                record = (
+                    {**cached, "connected": True, "name": volume_name(root)}
+                    if unchanged
+                    else cls.disk_record(root)
+                )
+                identity = record["media_id"]
+                previous = by_id.get(identity)
+                if identity in seen and seen[identity] != record["destination"]:
+                    by_id[identity] = {
+                        **record,
+                        "connected": False,
+                        "issue": "Deux supports portent la même identité.",
+                    }
+                    continue
+                seen[identity] = record["destination"]
+                if previous and previous.get("manifest_sha256"):
+                    changed = record["manifest_sha256"] != previous["manifest_sha256"]
+                    if changed:
+                        if record["generation"] <= previous["generation"]:
+                            by_id[identity] = {
+                                **previous,
+                                "connected": False,
+                                "issue": "La référence de ce disque a changé de façon inattendue.",
+                            }
+                            continue
+                        with Tree(root) as tree:
+                            chain = archive._history(tree, archive.current_manifest(tree))
+                        if previous["manifest_sha256"] not in {m.digest for m in chain}:
+                            by_id[identity] = {
+                                **previous,
+                                "connected": False,
+                                "issue": "L'historique du disque diverge de la référence connue.",
+                            }
+                            continue
+                by_id[record["media_id"]] = record
+            except (OSError, ColdVaultError, ValueError):
+                continue
+        return list(by_id.values())
+
     def startup(self):
-        records = self.task("Charger le catalogue local", lambda _: self.catalog.load())
+        def job(control):
+            records = self.scan(self.flatten(self.catalog.load()), control)
+            self.catalog.save(records)
+            return records
+
+        records = self.task("Retrouver les disques d'archive", job)
         if records is not None:
             self.records = records
             self.refresh()
+        self.timer.start()
+
+    def discover(self):
+        if self.busy or self.discovery is not None or QApplication.activeModalWidget():
+            return
+        snapshot = json.loads(json.dumps(self.records))
+        self.discovery = Worker(lambda c: self.scan(snapshot, c), self)
+        self.discovery.snapshot_revision = self.revision
+        self.discovery.finished.connect(self.discovered)
+        self.discovery.start()
+
+    def discovered(self):
+        worker = self.discovery
+        if worker is None:
+            return
+        if not self.busy and worker.error is None and worker.snapshot_revision == self.revision:
+            current = self.selected()
+            self.records = worker.value
+            self.refresh(current["media_id"] if current else None)
+        worker.error, worker.job, worker.control.callback = None, None, None
+        worker.deleteLater()
+        self.discovery = None
 
     def selected(self):
         row = self.list.currentRow()
-        if row < 0:
-            QMessageBox.information(self, "Choisir une archive", "Créez ou ouvrez un manifeste.")
-            return None
-        return self.records[row]
+        return self.records[row] if 0 <= row < len(self.records) else None
 
-    def remember(self, manifest, path, sources=None, media=None):
-        # Appel depuis le worker uniquement : le cache est écrit hors thread Qt.
-        records = json.loads(json.dumps(self.records))
-        record = next((r for r in records if r["archive_id"] == manifest.archive_id), None)
-        if record is None:
-            record = {"archive_id": manifest.archive_id, "sources": {}, "media": []}
-            records.append(record)
-        record.update(
-            name=manifest.name,
-            generation=manifest.generation,
-            manifest=str(path),
-            total_files=manifest.total_files,
-            total_bytes=manifest.total_bytes,
-        )
-        if sources is not None:
-            record["sources"] = {k: str(v) for k, v in sources.items()}
-        if media:
-            old = next((m for m in record["media"] if m["media_id"] == media["media_id"]), None)
-            if old:
-                old.update(media)
-            else:
-                record["media"].append(media)
-        self.catalog.save(records)
-        return records
-
-    def refresh(self, archive_id=None):
+    def refresh(self, media_id=None):
+        self.list.blockSignals(True)
         self.list.clear()
         for record in self.records:
             self.list.addItem(
-                f"{record['name']} · génération {record['generation']}\n"
-                f"{record['total_files']} fichiers · {volume(record['total_bytes'])} · "
-                f"{len(record['media'])} supports configurés"
+                f"{record['name']} · {record['total_files']} fichiers · "
+                f"{volume(record['total_bytes'])}"
             )
-        row = next((i for i, r in enumerate(self.records) if r["archive_id"] == archive_id), 0)
+        row = next((i for i, r in enumerate(self.records) if r["media_id"] == media_id), 0)
         if self.records:
             self.list.setCurrentRow(row)
+        self.list.blockSignals(False)
+        self.show_volume(row if self.records else -1)
 
-    def show_details(self, row):
-        if row < 0:
-            self.details.clear()
-            return
-        record = self.records[row]
-        lines = [f"Manifeste : {record['manifest']}", "Historique des derniers contrôles :"]
-        for item in record.get("media", []):
-            lines.extend(
-                [
-                    f"\n{item['label']} · {item['media_id']}",
-                    f"Dossier connu : {item['destination']}",
-                    f"Dernier état : {item.get('status', 'Support associé, non contrôlé')}",
-                    f"Dernier contrôle : {item.get('last_check', 'Aucun')}",
-                    f"Dernière mise à jour : {item.get('last_update', 'Aucune')}",
-                    f"Rapport : {item.get('report_path', 'Aucun')}",
-                ]
+    def show_volume(self, row):
+        record = self.records[row] if 0 <= row < len(self.records) else None
+        available = bool(record and record.get("connected"))
+        for button in self.actions[1:]:
+            button.setEnabled(available)
+        self.categories_button.setEnabled(available)
+        self.replication_action.setEnabled(available)
+        if not available:
+            self.browser.clear(
+                "Ce disque est déconnecté." if record else "Aucune archive sélectionnée."
             )
-        lines.append("\nHistorique complet et erreurs : .coldvault/reports sur chaque support.")
-        self.details.setPlainText("\n".join(lines))
-
-    def import_manifest(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Ouvrir un manifeste", filter="JSON (*.json)")
-        if not path:
-            return
-        records = self.task("Lire le manifeste", lambda _: self.remember(load_manifest(path), path))
-        if records is not None:
-            self.records = records
-            self.refresh()
-
-    def prepare(self, update=False):
-        record = self.selected() if update else None
-        if update and not record:
-            return
-        wizard = PrepareWizard(self, record)
-        if wizard.exec() != QDialog.DialogCode.Accepted:
+            self.state.setText(
+                "Reconnectez ce disque pour continuer."
+                if record
+                else "Créez une archive pour commencer."
+            )
+            if record and record.get("issue"):
+                self.state.setText(record["issue"])
             return
         try:
-            sources = wizard.sources.values()
-        except ColdVaultError as exc:
-            QMessageBox.warning(self, "Sources invalides", str(exc))
-            return
-        output, name = wizard.output.text(), wizard.name.text()
-
-        def job(control):
-            ensure_export_outside_sources(output, sources)
-            previous = load_manifest(record["manifest"]) if record else None
-            manifest = create_manifest(sources, name, previous=previous, control=control)
-            summary = {"fichiers": manifest.total_files, "volume": volume(manifest.total_bytes)}
-            if previous:
-                summary.update(update_summary(previous, manifest))
-                summary.update(source_comparison(manifest, sources))
-            export_new(output, manifest.to_bytes())
-            return self.remember(manifest, output, sources), manifest.archive_id, summary
-
-        result = self.task("Analyse et calcul des empreintes", job)
-        if result:
-            self.records, archive_id, summary = result
-            self.refresh(archive_id)
-            QMessageBox.information(
-                self,
-                "Référence préparée — copie à effectuer",
-                "Le manifeste est exporté. Examinez les ajouts et versions, "
-                "puis choisissez « Copier sur un disque ».\n\n" + self.preparation_summary(summary),
+            with Tree(record["destination"]) as tree:
+                tree.stat("Archives")  # Refuse un lien à la racine affichée.
+            root = Path(record["destination"]) / "Archives"
+            if self.browser.directory != root.resolve():
+                self.browser.boundary = None
+                self.browser.set_directory(root, boundary=root)
+                self.browser.tree.expandToDepth(0)
+            labels = {
+                "fully_verified": "Conforme au dernier contrôle complet",
+                "changed_since_verification": "Modifiée ou non conforme depuis le dernier contrôle",
+                "imports_verified_only": "Ajouts vérifiés · vérification complète à effectuer",
+            }
+            text = (
+                "Opération interrompue · reprise nécessaire"
+                if record.get("pending")
+                else labels[record["state"]]
             )
+            if any(
+                r["archive_id"] == record["archive_id"] and r["generation"] > record["generation"]
+                for r in self.records
+            ):
+                text = "Copie en retard · actualisation disponible dans le menu Archive"
+            self.state.setText(text)
+        except (OSError, ColdVaultError):
+            self.browser.clear("Disque indisponible ou arborescence inaccessible.")
+            self.state.setText("Reconnectez le disque pour continuer.")
+            for button in self.actions[1:]:
+                button.setEnabled(False)
+            self.categories_button.setEnabled(False)
+            self.replication_action.setEnabled(False)
+
+    def remember_disk(self, destination, media_id):
+        record = self.disk_record(destination, media_id)
+        records = [r for r in self.records if r["media_id"] != media_id] + [record]
+        self.catalog.save(records)
+        return records
+
+    def apply_disk(self, destination, media_id):
+        records = self.task(
+            "Actualiser le disque", lambda _: self.remember_disk(destination, media_id)
+        )
+        if records is not None:
+            self.records = records
+            self.refresh(media_id)
+
+    def initialize_progressive(self):
+        defaults = self.task("Lire les catégories", lambda _: self.catalog.load_categories())
+        if defaults is None:
+            return
+        dialog = NewArchiveDialog(self, defaults)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        destination, categories = dialog.destination.text(), dialog.categories
+
+        def inspect(_):
+            with Tree(destination) as tree:
+                if tree.exists(archive.CURRENT):
+                    manifest = archive.current_manifest(tree)
+                    return tree.root_id, archive.read_media(tree, manifest)["media_id"], []
+                return tree.root_id, None, archive.pending_operations(tree)
+
+        inspection = self.task("Identifier la destination", inspect)
+        if inspection is None:
+            return
+        root_id, existing, pending = inspection
+        if existing:
+            self.apply_disk(destination, existing)
+            return
+
+        def job(_):
+            if pending and pending[0]["kind"] == "initialize":
+                identity = pending[0]["media_id"]
+                archive.resume_initialization(destination, identity)
+            else:
+                _, media = archive.initialize_archive(
+                    destination,
+                    volume_name(destination),
+                    volume_name(destination),
+                    expected_root_id=root_id,
+                    categories=categories,
+                )
+                identity = media["media_id"]
+            self.catalog.save_categories(categories)
+            return identity, self.remember_disk(destination, identity)
+
+        result = self.task("Créer l'archive", job)
+        if result:
+            media_id, self.records = result
+            self.refresh(media_id)
+
+    def configure_selected_categories(self):
+        record = self.selected()
+        if not record:
+            return None
+        dialog = CategoriesDialog(self, record["categories"], required=record["categories"])
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        categories = dialog.values()
+
+        def job(_):
+            archive.configure_categories(record["destination"], record["media_id"], categories)
+            self.catalog.save_categories(categories)
+            return self.remember_disk(record["destination"], record["media_id"])
+
+        records = self.task("Configurer les catégories", job)
+        if records is not None:
+            self.records = records
+            self.refresh(record["media_id"])
+            return categories
+        return None
 
     @staticmethod
-    def preparation_summary(summary):
-        lines = [f"{summary['fichiers']} fichiers conservés · {summary['volume']}"]
-        labels = {
-            "new": "Nouveaux fichiers",
-            "modified": "Nouvelles versions",
-            "unchanged": "Fichiers inchangés",
-            "deleted_from_sources": "Absents des sources, conservés",
-        }
-        for key, label in labels.items():
-            if key in summary:
-                values = summary[key]
-                lines.append(f"\n{label} : {len(values)}")
-                lines.extend(values[:15])
-                if len(values) > 15:
-                    lines.append("… Voir le manifeste pour l'inventaire complet.")
-        lines.append("\nToute nouvelle version conserve les précédentes.")
-        return "\n".join(lines)
+    def import_message(imported, identical):
+        total = imported + identical
+        return (
+            f"{imported} / {total} fichiers importés\n"
+            f"{identical} / {total} fichiers identiques (ignorés)"
+        )
 
-    def copy(self):
+    def add_files(self):
         record = self.selected()
         if not record:
             return
-        wizard = PrepareWizard(self, record, copy_only=True)
-        if wizard.exec() != QDialog.DialogCode.Accepted:
+        destination, media_id = record["destination"], record["media_id"]
+        state = self.task("Lire l'archive", lambda _: archive.archive_status(destination, media_id))
+        if state is None:
             return
-        try:
-            sources = wizard.sources.values()
-        except ColdVaultError as exc:
-            QMessageBox.warning(self, "Sources invalides", str(exc))
-            return
-        media = MediaDialog(self, record)
-        if media.exec() != QDialog.DialogCode.Accepted:
-            return
-        destination, label, media_id = (
-            media.destination.text(),
-            media.label.text(),
-            media.expected.text(),
-        )
-        if not media_id:
-            answer = QMessageBox.question(
-                self,
-                "Associer ce support",
-                f"Initialiser le dossier vide {destination} pour "
-                f"l'archive {record['name']} sous le nom {label} ?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
+        pending = state["pending"]
+        message = None
+        if pending:
+            if pending[0]["kind"] == "categories":
+                result = self.task(
+                    "Reprendre les catégories",
+                    lambda _: archive.resume_categories(destination, media_id),
+                )
+                message = "Les catégories ont été mises à jour."
+            elif pending[0]["kind"] == "import":
+                replacement = None
+                if pending[0].get("sources") is None:
+                    replacement = QFileDialog.getExistingDirectory(
+                        self, "Retrouver le dossier source de cet ancien import"
+                    )
+                    if not replacement:
+                        return
+                result = self.task(
+                    "Reprendre l'ajout de fichiers",
+                    lambda c: archive.import_files(
+                        destination, media_id, resume=True, resume_source=replacement, control=c
+                    ),
+                )
+                if result is not None:
+                    message = self.import_message(
+                        len(pending[0]["temporaries"]), pending[0].get("identical_files", 0)
+                    )
+            else:
+                QMessageBox.information(
+                    self, "Copie interrompue", "Reprenez la copie depuis le menu Archive."
+                )
                 return
+        else:
+            wizard = ImportWizard(
+                self,
+                destination,
+                media_id,
+                state["manifest"].archive_categories,
+                task=self.task,
+                configure=self.configure_selected_categories,
+            )
+            if wizard.exec() != QDialog.DialogCode.Accepted:
+                return
+            selections, target = wizard.selections(), wizard.target()
+
+            def execute(control):
+                plan = archive.plan_selection(
+                    destination, media_id, selections, target, control=control
+                )
+                if plan.conflicts:
+                    raise ColdVaultError(
+                        "Conflits : aucun fichier n'a été écrasé. "
+                        "Choisissez un autre dossier de destination.\n\n"
+                        + "\n".join(plan.conflicts)
+                    )
+                manifest = archive.import_files(destination, media_id, plan, control=control)
+                message = self.import_message(len(plan.new), len(plan.identical))
+                if not plan.new and not plan.identical:
+                    message = f"{len(plan.directories)} dossiers créés, aucun fichier à importer."
+                return manifest, message
+
+            outcome = self.task("Importer les fichiers", execute)
+            if outcome is None:
+                return
+            result, message = outcome
+        if result is not None:
+            self.apply_disk(destination, media_id)
+            QMessageBox.information(self, "Ajout terminé", message)
+
+    def check_progressive(self):
+        record = self.selected()
+        if not record:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Vérifier l'archive")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(
+            plain(
+                f"Tous les fichiers de {record['name']} seront relus "
+                "et comparés à la référence enregistrée."
+            )
+        )
+        reconnected = QCheckBox("J'ai éjecté puis reconnecté ce disque depuis sa dernière écriture")
+        layout.addWidget(reconnected)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.addButton("Lancer la vérification", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        declared = reconnected.isChecked()
+
+        def job(control):
+            with Tree(record["destination"]) as tree:
+                manifest = archive.current_manifest(tree)
+            if manifest.digest != record["manifest_sha256"]:
+                raise ColdVaultError(
+                    "L'archive a changé. Attendez son actualisation avant de vérifier."
+                )
+            return archive.verify_archive(
+                record["destination"],
+                record["media_id"],
+                reference=manifest,
+                reconnected=declared,
+                control=control,
+            )
+
+        report = self.task("Vérification complète", job)
+        if report is not None:
+            self.apply_disk(record["destination"], record["media_id"])
+            ReportDialog(self, report).exec()
+
+    def replicate_progressive(self):
+        record = self.selected()
+        if not record:
+            return
+        destination = QFileDialog.getExistingDirectory(self, "Disque de destination de la copie")
+        if not destination:
+            return
 
         def planning(control):
-            manifest = load_manifest(record["manifest"])
-            identity = media_id
-            if not identity:
-                target = Path(destination).resolve(strict=True)
-                for source in sources.values():
-                    root = Path(source).resolve(strict=True)
-                    if root.is_relative_to(target) or target.is_relative_to(root):
-                        raise UnsafePath("Sources et destination doivent être distinctes")
-                identity = initialize_media(destination, manifest, label)["media_id"]
-            plan = plan_copy(manifest, sources, destination, identity, control=control)
-            records = self.remember(
-                manifest,
-                record["manifest"],
-                sources,
-                {"media_id": identity, "label": label, "destination": destination},
+            identity = None
+            with Tree(destination) as tree:
+                if tree.exists(archive.MARKER):
+                    with Tree(record["destination"]) as incoming:
+                        manifest = archive.current_manifest(incoming)
+                    identity = archive.read_media(tree, manifest)["media_id"]
+            return identity, archive.plan_replication(
+                record["destination"], record["media_id"], destination, identity, control=control
             )
-            return manifest, identity, plan, records
 
-        result = self.task("Analyser le support et préparer le plan", planning)
-        if not result:
+        result = self.task("Préparer la copie", planning)
+        if result is None:
             return
-        manifest, media_id, plan, self.records = result
-        self.refresh(manifest.archive_id)
+        identity, plan = result
         preview = PlanDialog(self, plan)
         if preview.exec() != QDialog.DialogCode.Accepted:
             return
         resume = preview.resume.isChecked()
 
-        def execute(control):
-            report = copy_archive(
-                manifest, sources, destination, media_id, resume=resume, control=control
-            )
-            media_record = {
-                "media_id": media_id,
-                "label": label,
-                "destination": destination,
-                "status": "Conforme immédiatement ; reconnexion à effectuer",
-                "generation": manifest.generation,
-                "last_check": report.finished_utc,
-                "last_update": utc_now(),
-                "report_path": str(
-                    Path(destination) / f".coldvault/reports/{report.report_id}.json"
-                ),
-            }
-            return self.remember(manifest, record["manifest"], sources, media_record)
-
-        records = self.task("Copie et relecture complète", execute)
-        if records is not None:
-            self.records = records
-            self.refresh(manifest.archive_id)
-            QMessageBox.information(
-                self,
-                "Contrôle immédiat conforme",
-                "La vérification après reconnexion reste à effectuer.\n\n"
-                "1. Éjectez le disque avec le système d'exploitation.\n"
-                "2. Débranchez-le puis rebranchez-le.\n"
-                "3. Choisissez « Vérifier un disque » et déclarez cette reconnexion.\n\n"
-                "ColdVault ne détecte pas physiquement ces gestes.",
-            )
-
-    def check(self):
-        record = self.selected()
-        if not record:
-            return
-        media = MediaDialog(self, record, verifying=True)
-        if media.exec() != QDialog.DialogCode.Accepted:
-            return
-        output, _ = QFileDialog.getSaveFileName(
-            self, "Exporter le nouveau rapport", filter="JSON (*.json)"
-        )
-        if not output:
-            return
-        destination, media_id, label = (
-            media.destination.text(),
-            media.expected.text(),
-            media.label.text(),
-        )
-        reconnected, record_on_media = (
-            media.reconnected.isChecked(),
-            media.record_report.isChecked(),
-        )
-
         def job(control):
-            manifest = load_manifest(record["manifest"])
-            ensure_export_outside_sources(output, record.get("sources", {}))
-            # Le rapport indépendant ne doit pas être placé dans le contenu à vérifier.
-            if Path(output).absolute().parent.resolve().is_relative_to(Path(destination).resolve()):
-                raise UnsafePath("Choisir un dossier de rapport indépendant du support")
-            report = verify(
-                manifest,
+            _, media, _ = archive.replicate_archive(
+                record["destination"],
+                record["media_id"],
                 destination,
-                expected_media_id=media_id or None,
+                identity,
+                label=volume_name(destination),
+                resume=resume,
                 control=control,
-                context="after_reconnection" if reconnected else "standalone",
-                user_declared_reconnected=reconnected,
+                expected_destination_root_id=plan["destination_root_id"],
+                expected_manifest_sha256=plan["manifest_sha256"],
             )
-            export_new(output, report.to_bytes())
-            if record_on_media:
-                if not report.media_id:
-                    raise ColdVaultError(
-                        "Le rapport est exporté ; ce support n'a pas d'identité ColdVault"
-                    )
-                record_report(manifest, destination, report.media_id, report)
-            status = (
-                "Conforme après reconnexion déclarée"
-                if reconnected
-                else "Contrôle complet conforme"
-            )
-            if not report.ok:
-                status = "Non conforme ou contrôle interrompu — voir le rapport"
-            media_record = (
-                {
-                    "media_id": report.media_id,
-                    "label": label,
-                    "destination": destination,
-                    "status": status,
-                    "generation": manifest.generation,
-                    "last_check": report.finished_utc,
-                    "report_path": output,
-                }
-                if report.media_id
-                else None
-            )
-            return self.remember(manifest, record["manifest"], media=media_record), report
+            return media["media_id"], self.remember_disk(destination, media["media_id"])
 
-        result = self.task("Vérification SHA-256 complète", job)
+        result = self.task("Copier et vérifier", job)
         if result:
-            self.records, report = result
-            self.refresh(record["archive_id"])
-            summary = {}
-            for item in report.results:
-                summary[item.status] = summary.get(item.status, 0) + 1
-            labels = {
-                "verified": "Vérifiés",
-                "missing": "Manquants",
-                "size_mismatch": "Taille différente",
-                "hash_mismatch": "Empreinte différente",
-                "io_error": "Erreur de lecture",
-                "extra": "Supplémentaires",
-                "temporary": "Temporaires résiduels",
-                "not_verified": "Non vérifiés",
-            }
-            QMessageBox.information(
-                self,
-                "Contrôle conforme" if report.ok else "Contrôle non conforme",
-                f"Rapport exporté : {output}\n\n"
-                + "\n".join(f"{labels.get(key, key)} : {count}" for key, count in summary.items()),
-            )
+            media_id, self.records = result
+            self.refresh(media_id)
 
-    def export(self):
-        record = self.selected()
-        if not record:
-            return
-        destination = QFileDialog.getExistingDirectory(self, "Dossier indépendant d'export")
-        if not destination:
-            return
-
-        def job(_):
-            target = Path(destination).resolve(strict=True)
-            roots = list(record.get("sources", {}).values()) + [
-                m["destination"] for m in record["media"]
-            ]
-            if any(target.is_relative_to(Path(root).resolve()) for root in roots):
-                raise UnsafePath("Choisir un dossier indépendant des sources et archives")
-            manifest = load_manifest(record["manifest"])
-            export_new(target / manifest.filename, manifest.to_bytes())
-            count = 1
-            for media in record["media"]:
-                if media.get("report_path"):
-                    path = Path(media["report_path"])
-                    export_new(
-                        target / f"rapport-{media['media_id']}-{path.name}", path.read_bytes()
-                    )
-                    count += 1
-            return count
-
-        count = self.task("Exporter le manifeste et les derniers rapports", job)
-        if count:
-            QMessageBox.information(
-                self, "Export terminé", f"{count} fichiers exportés dans {destination}."
-            )
+    def closeEvent(self, event):
+        self.timer.stop()
+        if self.discovery is not None:
+            self.discovery.control.cancel()
+            self.discovery.wait()
+        super().closeEvent(event)
 
 
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("ColdVault")
     app.setOrganizationName("ColdVault")
+    translator = QTranslator(app)
+    if translator.load("qtbase_fr", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(translator)
     directory = Path(
         QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
     )

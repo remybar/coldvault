@@ -9,12 +9,20 @@ pytest.importorskip("PySide6.QtWidgets")
 from PySide6.QtCore import QCoreApplication, QEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
 
-from coldvault.gui import Catalog, JobDialog, PlanDialog, PrepareWizard, Window  # noqa: E402
+from coldvault.gui import Catalog, JobDialog, PlanDialog, Window  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def app():
     return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def isolate_local_explorers(tmp_path, monkeypatch):
+    from PySide6.QtCore import QDir, QStorageInfo
+
+    monkeypatch.setattr(QStorageInfo, "mountedVolumes", lambda: [])
+    monkeypatch.setattr(QDir, "homePath", lambda: str(tmp_path))
 
 
 @pytest.fixture(autouse=True)
@@ -105,108 +113,351 @@ def test_plan_blocks_unknown_extras_and_requires_resume(app):
     assert resumed.execute_button.isEnabled()
 
 
-def test_sources_are_editable_and_optional_for_rechecking_existing_copy(app, tmp_path):
-    wizard = PrepareWizard(None)
-    assert not wizard.sources.isComplete()
-    wizard.sources.add_row("Photos", tmp_path)
-    assert wizard.sources.isComplete()
-    assert wizard.sources.values() == {"Photos": str(tmp_path)}
-    assert PrepareWizard(None, copy_only=True).sources.isComplete()
+def select_paths(app, browser, paths):
+    from PySide6.QtCore import QItemSelectionModel
+    from PySide6.QtTest import QTest
+
+    for _ in range(100):
+        app.processEvents()
+        if all(browser.model.index(str(p)).isValid() for p in paths):
+            break
+        QTest.qWait(10)
+    browser.tree.clearSelection()
+    for path in paths:
+        index = browser.model.index(str(path))
+        assert index.isValid(), path
+        browser.tree.selectionModel().select(
+            index, QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        )
+    app.processEvents()
 
 
-def test_catalog_and_home_do_not_claim_current_integrity(app, tmp_path):
-    catalog = Catalog(tmp_path)
-    record = {
-        "name": "Famille",
-        "archive_id": "test",
-        "generation": 1,
-        "total_files": 3,
-        "total_bytes": 10,
-        "manifest": "reference.json",
-        "sources": {},
-        "media": [],
-    }
-    catalog.save([record])
-    assert catalog.load() == [record]
-    window = Window(catalog)
-    window.records = catalog.load()
+def test_source_explorer_mixed_selection_and_basket_across_directories(app, tmp_path):
+    from coldvault.browsers import SourcePage
+
+    folder = tmp_path / "Photos"
+    folder.mkdir()
+    file = tmp_path / "document.txt"
+    file.write_bytes(b"document")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    other = elsewhere / "other.txt"
+    other.write_bytes(b"other")
+    page = SourcePage()
+    page.browser.set_directory(tmp_path)
+    assert not page.isComplete()
+    select_paths(app, page.browser, [folder, file])
+    assert set(page.paths()) == {str(folder), str(file)}
+    assert page.isComplete()
+    page.keep_selection()
+    page.browser.set_directory(elsewhere)
+    select_paths(app, page.browser, [other])
+    assert set(page.paths()) == {str(folder), str(file), str(other)}
+    page.basket.item(0).setSelected(True)
+    page.remove_selection()
+    assert len(page.paths()) == 1
+
+
+def test_destination_explorer_category_boundary_and_safe_new_folder(app, tmp_path, monkeypatch):
+    from coldvault.archive import initialize_archive
+    from coldvault.browsers import ImportWizard, QInputDialog
+    from coldvault.errors import ColdVaultError
+
+    disk = tmp_path / "A"
+    disk.mkdir()
+    _, media = initialize_archive(disk, "A", "A", categories=("Famille", "Enfants"))
+    folder = disk / "Archives/Enfants/Photos"
+    folder.mkdir()
+    wizard = ImportWizard(
+        None, disk, media["media_id"], ("Famille", "Enfants"), task=lambda title, job: job(None)
+    )
+    page = wizard.destination
+    page.category.setCurrentText("Enfants")
+    assert page.target() == "Archives/Enfants"
+    select_paths(app, page.browser, [folder])
+    assert wizard.target() == "Archives/Enfants/Photos"
+    with pytest.raises(ColdVaultError):
+        page.browser.set_directory(disk)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("2027", True))
+    page.new_folder()
+    assert wizard.target() == "Archives/Enfants/Photos/2027"
+    assert (folder / "2027").is_dir()
+    assert page.browser.directory == (disk / "Archives/Enfants").resolve()
+    assert page.browser.selected_paths() == [folder / "2027"]
+    root_index = page.browser.model.index(str(disk / "Archives/Enfants"))
+    assert page.browser.tree.rootIndex() == root_index
+    assert page.browser.tree.isExpanded(page.browser.model.index(str(folder)))
+    assert page.browser.address.isReadOnly()
+    assert page.browser.model.isReadOnly()
+
+
+def test_home_shows_only_volume_summary_and_readonly_archive_tree(app, tmp_path):
+    from PySide6.QtWidgets import QPushButton
+
+    from coldvault import archive
+    from coldvault.gui import Catalog, Window
+
+    disk = tmp_path / "FAMILLE_A"
+    disk.mkdir()
+    _, media = archive.initialize_archive(disk, "Hidden logical name", "Hidden physical label")
+    window = Window(Catalog(tmp_path / "cache"))
+    window.records = [Window.disk_record(disk, media["media_id"])]
     window.refresh()
-    assert window.list.count() == 1
-    assert "derniers rapports" in window.statusBar().currentMessage()
-    assert "reference.json" in window.details.toPlainText()
-    assert QDialog.DialogCode.Accepted == 1
+    text = window.list.item(0).text()
+    assert text == "FAMILLE_A · 0 fichiers · 0.0 o"
+    assert "génération" not in text and media["media_id"] not in text
+    assert window.browser.model.isReadOnly()
+    assert window.browser.directory == (disk / "Archives").resolve()
+    buttons = {b.text() for b in window.findChildren(QPushButton)}
+    assert {"Nouvelle archive", "Ajouter des fichiers", "Vérifier l'archive"}.issubset(buttons)
+    assert not {"Ouvrir un disque", "Exporter", "Afficher les outils des archives V1"} & buttons
+    assert not hasattr(window, "details")
+    selected = window.browser.model.index(str(disk / "Archives/Famille"))
+    window.browser.tree.expand(selected)
+    window.refresh(media["media_id"])
+    assert window.browser.tree.isExpanded(selected)  # La découverte ne replie pas l'arbre.
     window.close()
 
 
-def test_graphical_lifecycle_uses_engine_workers(app, tmp_path, monkeypatch):
-    from coldvault import gui
+def test_graphical_creation_multiselect_custom_category_verification_and_restart(
+    app, tmp_path, monkeypatch
+):
+    from coldvault import archive, gui
 
-    source = tmp_path / "Photos"
-    source.mkdir()
-    (source / "photo.jpg").write_bytes(b"original")
-    hdd = tmp_path / "HDD"
-    hdd.mkdir()
-    manifest_path = tmp_path / "g1.json"
-    report_path = tmp_path / "report.json"
-    messages, failures = [], []
-    monkeypatch.setattr(gui.QMessageBox, "information", lambda *args: messages.append(args[1:]))
-    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *args: failures.append(args[1:]))
+    disk = tmp_path / "FAMILLE_A"
+    disk.mkdir()
+    folder = tmp_path / "Photos"
+    folder.mkdir()
+    (folder / "photo.txt").write_bytes(b"photo")
+    file = tmp_path / "note.txt"
+    file.write_bytes(b"note")
+    failures = []
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: failures.append(a[2]))
+    monkeypatch.setattr(gui.QMessageBox, "information", lambda *a: None)
     monkeypatch.setattr(
-        gui.QMessageBox, "question", lambda *args: gui.QMessageBox.StandardButton.Yes
+        gui.QMessageBox,
+        "question",
+        lambda *a: pytest.fail("Aucune confirmation supplémentaire attendue"),
     )
-    wizard_type = gui.PrepareWizard
-    media_type = gui.MediaDialog
-    plan_type = gui.PlanDialog
+    create_type, wizard_type = gui.NewArchiveDialog, gui.ImportWizard
 
-    def wizard(parent, record=None, **kwargs):
-        dialog = wizard_type(parent, record, **kwargs)
-        if not record:
-            dialog.sources.add_row("Photos", source)
-        dialog.output.setText(str(manifest_path))
+    def new(parent, categories):
+        dialog = create_type(parent, categories)
+        dialog.destination.setText(str(disk))
+        dialog.categories = ("Famille", "Enfants")
         dialog.exec = lambda: QDialog.DialogCode.Accepted
         return dialog
 
-    def medium(parent, record, **kwargs):
-        dialog = media_type(parent, record, **kwargs)
-        dialog.destination.setText(str(hdd))
-        if kwargs.get("verifying"):
-            dialog.reconnected.setChecked(True)  # Geste utilisateur simulé, pas preuve matérielle.
-            dialog.record_report.setChecked(True)
+    def wizard(parent, destination, media_id, categories, **kwargs):
+        dialog = wizard_type(parent, destination, media_id, categories, **kwargs)
+        dialog.sources.browser.set_directory(tmp_path)
+        select_paths(app, dialog.sources.browser, [folder, file])
+        dialog.destination.category.setCurrentText("Enfants")
         dialog.exec = lambda: QDialog.DialogCode.Accepted
         return dialog
 
-    def preview(parent, plan):
-        dialog = plan_type(parent, plan)
-        assert dialog.execute_button.isEnabled()
-        dialog.exec = lambda: QDialog.DialogCode.Accepted
-        return dialog
-
-    monkeypatch.setattr(gui, "PrepareWizard", wizard)
-    monkeypatch.setattr(gui, "MediaDialog", medium)
-    monkeypatch.setattr(gui, "PlanDialog", preview)
-    monkeypatch.setattr(gui.QFileDialog, "getSaveFileName", lambda *a, **kw: (str(report_path), ""))
+    original_exec = gui.QDialog.exec
+    monkeypatch.setattr(
+        gui.QDialog,
+        "exec",
+        lambda dialog: (
+            QDialog.DialogCode.Accepted
+            if dialog.windowTitle()
+            in {"Vérifier l'archive", "Archive conforme", "Différences détectées"}
+            else original_exec(dialog)
+        ),
+    )
+    monkeypatch.setattr(gui, "NewArchiveDialog", new)
+    monkeypatch.setattr(gui, "ImportWizard", wizard)
     window = Window(Catalog(tmp_path / "cache"))
-    window.prepare()
+    window.initialize_progressive()
     assert not failures
-    assert manifest_path.exists()
-    assert window.list.count() == 1
-    window.copy()
+    assert window.records[0]["name"] == "FAMILLE_A"
+    assert window.catalog.load_categories() == ("Famille", "Enfants")
+    window.add_files()
     assert not failures
-    assert len(window.records[0]["media"]) == 1
-    assert "reconnexion à effectuer" in window.details.toPlainText()
-    window.check()
+    assert (disk / "Archives/Enfants/Photos/photo.txt").read_bytes() == b"photo"
+    assert (disk / "Archives/Enfants/note.txt").read_bytes() == b"note"
+    assert window.records[0]["total_files"] == 2
+    window.check_progressive()
     assert not failures
-    assert report_path.exists()
-    assert "Conforme après reconnexion déclarée" in window.details.toPlainText()
-    (source / "new.jpg").write_bytes(b"new")
-    manifest_path = tmp_path / "g2.json"
-    window.prepare(update=True)
+    assert window.records[0]["state"] == "fully_verified"
+    assert "Conforme" in window.state.text()
+    assert list((disk / "Rapports").glob("*.json"))
+    window.close()
+    reopened = Window(Catalog(tmp_path / "cache"))
+    reopened.startup()
+    assert len(reopened.records) == 1
+    assert reopened.records[0]["name"] == "FAMILLE_A"
+    assert reopened.records[0]["connected"]
+    assert archive.verify_archive(disk, reopened.records[0]["media_id"]).ok
+    reopened.close()
+
+
+def test_catalog_categories_and_disconnected_archive(app, tmp_path):
+    from coldvault import archive
+
+    disk = tmp_path / "A"
+    disk.mkdir()
+    _, media = archive.initialize_archive(disk, "A", "A")
+    record = Window.disk_record(disk, media["media_id"])
+    catalog = Catalog(tmp_path / "cache")
+    catalog.save([record])
+    catalog.save_categories(("Famille", "Projets"))
+    assert catalog.load()[0]["media_id"] == media["media_id"]
+    assert catalog.load_categories() == ("Famille", "Projets")
+    disk.rename(tmp_path / "disconnected")
+    from coldvault.control import Control
+
+    records = Window.scan(catalog.load(), Control())
+    assert not records[0]["connected"]
+    window = Window(catalog)
+    window.records = records
+    window.refresh()
+    assert not window.actions[1].isEnabled()
+    assert not window.actions[2].isEnabled()
+    assert "Reconnectez" in window.state.text()
+    window.close()
+
+
+def test_wizard_displays_both_explorers_and_keeps_selection(app, tmp_path):
+    from coldvault.archive import initialize_archive
+    from coldvault.browsers import ImportWizard
+
+    disk = tmp_path / "A"
+    disk.mkdir()
+    _, media = initialize_archive(disk, "A", "A")
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"selected")
+    wizard = ImportWizard(
+        None,
+        disk,
+        media["media_id"],
+        ("Famille", "Remy", "Angelique"),
+        task=lambda title, job: job(None),
+    )
+    wizard.sources.browser.set_directory(tmp_path)
+    wizard.show()
+    app.processEvents()
+    assert not wizard.forward.isEnabled()
+    assert wizard.forward.text() == "Suivant"
+    assert wizard.cancel.text() == "Annuler"
+    assert wizard.cancel.geometry().right() < wizard.forward.geometry().left()
+    assert wizard.forward.geometry().right() >= wizard.width() - 25
+    assert not wizard.back.isVisible()
+    select_paths(app, wizard.sources.browser, [source])
+    assert wizard.forward.isEnabled()
+    wizard.next()
+    app.processEvents()
+    assert wizard.pages.currentWidget() is wizard.destination
+    assert wizard.forward.text() == "Importer"
+    assert wizard.back.isVisible()
+    assert wizard.back.geometry().left() < 25
+    assert wizard.cancel.geometry().right() < wizard.forward.geometry().left()
+    assert wizard.forward.geometry().right() >= wizard.width() - 25
+    assert wizard.target() == "Archives/Famille"
+    wizard.previous()
+    assert wizard.selections() == [str(source)]
+    wizard.close()
+
+
+def test_discovery_does_not_adopt_changed_reference(app, tmp_path):
+    from dataclasses import replace
+
+    from coldvault import archive
+    from coldvault.control import Control
+
+    disk = tmp_path / "A"
+    disk.mkdir()
+    original, media = archive.initialize_archive(disk, "A", "A")
+    record = Window.disk_record(disk, media["media_id"])
+    modified = replace(original, name="Changed externally")
+    (disk / archive.HISTORY / modified.filename).write_bytes(modified.to_bytes())
+    (disk / archive.CURRENT).write_bytes(modified.to_bytes())
+    found = Window.scan([record], Control())
+    assert found[0]["manifest_sha256"] == original.digest
+    assert not found[0]["connected"]
+    assert "inattendue" in found[0]["issue"]
+
+
+def test_discovery_avoids_reloading_unchanged_manifest_and_detects_new_jobs(
+    app, tmp_path, monkeypatch
+):
+    from coldvault import archive
+    from coldvault.control import Control
+
+    disk = tmp_path / "A"
+    disk.mkdir()
+    _, media = archive.initialize_archive(disk, "A", "A")
+    record = Window.disk_record(disk, media["media_id"])
+    original = Window.disk_record
+    calls = []
+
+    def loaded(*args):
+        calls.append(args[0])
+        return original(*args)
+
+    monkeypatch.setattr(Window, "disk_record", staticmethod(loaded))
+    assert Window.scan([record], Control())[0]["connected"]
+    assert not calls
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "file").write_bytes(b"interrupted")
+    plan = archive.plan_selection(disk, media["media_id"], [source], "Archives/Famille")
+    control = Control()
+    control.callback = lambda event: control.cancel()
+    from coldvault.errors import Cancelled
+
+    with pytest.raises(Cancelled):
+        archive.import_files(disk, media["media_id"], plan, control=control)
+    record = Window.scan([record], Control())[0]
+    assert calls and record["pending"]
+
+
+def test_direct_import_summary_counts_identical_files_and_blocks_conflicts(
+    app, tmp_path, monkeypatch
+):
+    from coldvault import archive, gui
+
+    disk = tmp_path / "A"
+    disk.mkdir()
+    _, media = archive.initialize_archive(disk, "A", "A")
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    files = [sources / f"file-{i}.txt" for i in range(8)]
+    for i, file in enumerate(files):
+        file.write_text(f"content {i}")
+    initial = archive.plan_selection(disk, media["media_id"], files[:3], "Archives/Famille")
+    archive.import_files(disk, media["media_id"], initial)
+    wizard_type = gui.ImportWizard
+    messages, failures = [], []
+    monkeypatch.setattr(gui.QMessageBox, "information", lambda *a: messages.append(a[2]))
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: failures.append(a[2]))
+    monkeypatch.setattr(gui.QMessageBox, "question", lambda *a: pytest.fail("Pas de confirmation"))
+
+    def wizard(parent, destination, media_id, categories, **kwargs):
+        dialog = wizard_type(parent, destination, media_id, categories, **kwargs)
+        dialog.sources.browser.set_directory(sources)
+        select_paths(app, dialog.sources.browser, files)
+        dialog.exec = lambda: QDialog.DialogCode.Accepted
+        return dialog
+
+    monkeypatch.setattr(gui, "ImportWizard", wizard)
+    window = Window(Catalog(tmp_path / "cache"))
+    window.records = [Window.disk_record(disk, media["media_id"])]
+    window.refresh()
+    window.add_files()
     assert not failures
-    assert window.records[0]["generation"] == 2
-    window.copy()
-    assert not failures
-    assert len(list(hdd.glob(".coldvault/manifests/*.json"))) == 2
-    assert (hdd / "data/000001/Photos/photo.jpg").read_bytes() == b"original"
-    assert (hdd / "data/000002/Photos/new.jpg").read_bytes() == b"new"
-    assert messages
+    assert messages[-1] == "5 / 8 fichiers importés\n3 / 8 fichiers identiques (ignorés)"
+    assert window.records[0]["total_files"] == 8
+    window.add_files()
+    assert messages[-1] == "0 / 8 fichiers importés\n8 / 8 fichiers identiques (ignorés)"
+    before = (disk / archive.CURRENT).read_bytes()
+    files[0].write_text("different")
+    messages.clear()
+    window.add_files()
+    assert failures and "file-0.txt" in failures[-1]
+    assert not messages
+    assert (disk / archive.CURRENT).read_bytes() == before
+    assert (disk / "Archives/Famille/file-0.txt").read_text() == "content 0"
     window.close()

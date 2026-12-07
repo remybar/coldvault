@@ -8,6 +8,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+from . import archive
 from .control import Control, Progress
 from .engine import (
     copy_archive,
@@ -75,6 +76,61 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enregistrer aussi le contrôle sur le support identifié",
     )
+    init_archive = sub.add_parser("archive-init", help="Initialiser une archive progressive vide")
+    init_archive.add_argument("--destination", required=True)
+    init_archive.add_argument(
+        "--name", help="Nom interne facultatif ; nom de destination par défaut"
+    )
+    init_archive.add_argument("--label", help="Nom du support facultatif")
+    init_archive.add_argument("--category", action="append", help="Une option par catégorie")
+    categories = sub.add_parser("archive-categories", help="Ajouter des catégories à une archive")
+    categories.add_argument("--destination", required=True)
+    categories.add_argument("--media-id", required=True)
+    categories.add_argument(
+        "--category",
+        action="append",
+        required=True,
+        help="Liste complète, catégories existantes comprises",
+    )
+    recover_init = sub.add_parser(
+        "archive-init-resume", help="Reprendre une initialisation interrompue"
+    )
+    recover_init.add_argument("--destination", required=True)
+    recover_init.add_argument("--media-id", required=True)
+    add = sub.add_parser("archive-import", help="Analyser un ajout ; copier avec --execute")
+    add.add_argument("--destination", required=True)
+    add.add_argument("--media-id", required=True)
+    selection = add.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--source", help="Importer le contenu d'un dossier")
+    selection.add_argument(
+        "--item", action="append", help="Fichier ou dossier à conserver par son nom"
+    )
+    add.add_argument("--target", required=True, help="Archives/Catégorie/sous-dossier")
+    add.add_argument("--execute", action="store_true")
+    resume = sub.add_parser("archive-resume", help="Reprendre un import interrompu")
+    resume.add_argument("--destination", required=True)
+    resume.add_argument("--media-id", required=True)
+    resume.add_argument("--source", help="Dossier de remplacement pour un ancien import simple")
+    full = sub.add_parser(
+        "archive-verify", help="Vérifier et enregistrer un rapport sur le support"
+    )
+    full.add_argument("--destination", required=True)
+    full.add_argument("--media-id", required=True)
+    full.add_argument("--manifest", help="Référence indépendante facultative")
+    full.add_argument("--report", help="Export indépendant facultatif")
+    full.add_argument("--after-reconnection", action="store_true")
+    replica = sub.add_parser("archive-replicate", help="Créer ou actualiser une seconde copie")
+    replica.add_argument("--source", required=True)
+    replica.add_argument("--source-media-id", required=True)
+    replica.add_argument("--destination", required=True)
+    replica.add_argument("--media-id", help="Obligatoire pour une destination déjà associée")
+    replica.add_argument("--label", default="FAMILLE_B")
+    replica.add_argument("--execute", action="store_true")
+    replica.add_argument("--resume", action="store_true")
+    export = sub.add_parser("archive-export", help="Exporter référence, historique et rapports")
+    export.add_argument("--destination", required=True, help="Racine de l'archive")
+    export.add_argument("--media-id", required=True)
+    export.add_argument("--output", required=True, help="Dossier indépendant existant")
     return app
 
 
@@ -95,7 +151,117 @@ def main(argv: list[str] | None = None) -> int:
     control = Control(progress)
     previous_handler = signal.signal(signal.SIGINT, lambda *_: control.cancel())
     try:
-        if args.command in {"create", "update"}:
+        if args.command == "archive-init":
+            name = args.name or Path(args.destination).resolve().name
+            manifest, media = archive.initialize_archive(
+                args.destination,
+                name,
+                args.label or name,
+                categories=tuple(args.category) if args.category else archive.CATEGORIES,
+            )
+            print(json.dumps({**media, "manifest_sha256": manifest.digest}, indent=2))
+        elif args.command == "archive-export":
+            count = archive.export_archive(args.destination, args.media_id, args.output)
+            print(json.dumps({"exported_files": count}))
+        elif args.command == "archive-init-resume":
+            manifest = archive.resume_initialization(args.destination, args.media_id)
+            print(json.dumps({"generation": manifest.generation, "sha256": manifest.digest}))
+        elif args.command == "archive-categories":
+            manifest = archive.configure_categories(
+                args.destination, args.media_id, tuple(args.category)
+            )
+            print(
+                json.dumps(
+                    {"categories": manifest.archive_categories, "generation": manifest.generation}
+                )
+            )
+        elif args.command == "archive-import":
+            plan = (
+                archive.plan_selection(
+                    args.destination, args.media_id, args.item, args.target, control=control
+                )
+                if args.item
+                else (
+                    archive.plan_import(
+                        args.destination, args.media_id, args.source, args.target, control=control
+                    )
+                )
+            )
+            print(
+                json.dumps(
+                    {
+                        "new": plan.new,
+                        "identical": plan.identical,
+                        "conflicts": plan.conflicts,
+                        "copy_bytes": plan.copy_bytes,
+                        "free_bytes": plan.free_bytes,
+                    },
+                    indent=2,
+                ),
+                flush=True,
+            )
+            if args.execute:
+                manifest = archive.import_files(
+                    args.destination, args.media_id, plan, control=control
+                )
+                print(
+                    json.dumps(
+                        {
+                            "generation": manifest.generation,
+                            "manifest_sha256": manifest.digest,
+                            "status": "imports_verified_only",
+                        }
+                    )
+                )
+        elif args.command == "archive-resume":
+            manifest = archive.import_files(
+                args.destination,
+                args.media_id,
+                resume_source=args.source,
+                resume=True,
+                control=control,
+            )
+            print(json.dumps({"generation": manifest.generation, "sha256": manifest.digest}))
+        elif args.command == "archive-verify":
+            report = archive.verify_archive(
+                args.destination,
+                args.media_id,
+                reference=load_manifest(args.manifest) if args.manifest else None,
+                reconnected=args.after_reconnection,
+                control=control,
+            )
+            if args.report:
+                target = Path(args.report).absolute()
+                if target.parent.resolve().is_relative_to(Path(args.destination).resolve()):
+                    raise ColdVaultError("Choisir un export en dehors du support")
+                export_new(target, report.to_bytes())
+            print(report.to_bytes().decode(), end="")
+            if any(r.status == "not_verified" for r in report.results):
+                return 130
+            return 0 if report.ok else 1
+        elif args.command == "archive-replicate":
+            plan = archive.plan_replication(
+                args.source, args.source_media_id, args.destination, args.media_id, control=control
+            )
+            print(json.dumps(plan, indent=2), flush=True)
+            if args.execute:
+                if not plan["space_ok"] or plan["unexpected_files"]:
+                    raise ColdVaultError("Plan bloqué : espace insuffisant ou fichiers inattendus")
+                manifest, media, report = archive.replicate_archive(
+                    args.source,
+                    args.source_media_id,
+                    args.destination,
+                    args.media_id,
+                    label=args.label,
+                    resume=args.resume,
+                    control=control,
+                    expected_destination_root_id=plan["destination_root_id"],
+                    expected_manifest_sha256=plan["manifest_sha256"],
+                )
+                print(
+                    json.dumps({"generation": manifest.generation, "media": media, "ok": report.ok})
+                )
+        elif args.command in {"create", "update"}:
             sources = sources_from(args.source)
             ensure_export_outside_sources(args.output, sources)
             previous = load_manifest(args.manifest) if args.command == "update" else None

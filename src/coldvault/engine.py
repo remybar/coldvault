@@ -203,10 +203,14 @@ def _inspect(tree: Tree, entry: Entry, control: Control, on_chunk=None) -> Resul
         info = tree.stat(entry.path)
         if not stat.S_ISREG(info.st_mode):
             return Result(entry.path, "io_error", "Le chemin n'est pas un fichier régulier")
-        if info.st_size != entry.size:
-            return Result(entry.path, "size_mismatch", f"Attendu {entry.size}, lu {info.st_size}")
-        digest, _, _ = hash_file(tree, entry.path, control, on_chunk)
-        return Result(entry.path, "verified" if digest == entry.sha256 else "hash_mismatch")
+        digest, size, _ = hash_file(tree, entry.path, control, on_chunk)
+        if size != entry.size:
+            return Result(entry.path, "size_mismatch", f"Attendu {entry.size}, lu {size}")
+        if digest != entry.sha256:
+            return Result(
+                entry.path, "hash_mismatch", f"SHA-256 attendu {entry.sha256}, lu {digest}"
+            )
+        return Result(entry.path, "verified")
     except FileNotFoundError:
         return Result(entry.path, "missing")
     except (OSError, ColdVaultError) as exc:
@@ -310,8 +314,13 @@ def verify(
             expected = {e.path for e in manifest.files}
             try:
                 control.checkpoint()
-                for path, info in tree.walk(skip_metadata=True):
+                for path, info in tree.walk(
+                    skip_metadata=True,
+                    only_roots={"Archives"} if manifest.format_version == 2 else None,
+                ):
                     control.checkpoint()
+                    if manifest.format_version == 2 and not path.startswith("Archives/"):
+                        continue
                     if stat.S_ISREG(info.st_mode) and path not in expected:
                         status = "temporary" if Path(path).name.startswith(".cv-") else "extra"
                         results.append(Result(path, status))

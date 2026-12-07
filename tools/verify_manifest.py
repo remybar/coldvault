@@ -39,7 +39,7 @@ def main(argv=None):
         return 2
     try:
         manifest = json.loads(Path(args[0]).read_text(encoding="utf-8"))
-        if manifest["format_version"] != 1:
+        if manifest["format_version"] not in (1, 2):
             raise ValueError("Version de manifeste inconnue")
         selected = Path(args[1]).absolute()
         info = selected.lstat()
@@ -87,8 +87,12 @@ def main(argv=None):
             raise exc
 
         for directory, folders, files in os.walk(root, followlinks=False, onerror=walk_error):
-            if Path(directory) == root and ".coldvault" in folders:
-                folders.remove(".coldvault")
+            if Path(directory) == root:
+                if manifest["format_version"] == 2:
+                    folders[:] = [name for name in folders if name == "Archives"]
+                    files = []
+                elif ".coldvault" in folders:
+                    folders.remove(".coldvault")
             for name in folders + files:
                 path = Path(directory) / name
                 info = path.lstat()

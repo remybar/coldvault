@@ -154,3 +154,151 @@ def test_independent_reader_without_package(archive, tmp_path):
     (target / manifest.files[0].path).write_bytes(b"wrong")
     bad = subprocess.run(command, capture_output=True, text=True, check=False)
     assert bad.returncode == 1
+
+
+def test_progressive_cli_and_independent_reader(tmp_path, capsys):
+    a, b, source, output = (tmp_path / name for name in ("A", "B", "source", "exports"))
+    for path in (a, b, source, output):
+        path.mkdir()
+    (source / "file").write_bytes(b"portable")
+    assert main(["archive-init", "--destination", str(a), "--name", "Famille", "--label", "A"]) == 0
+    media_id = json.loads(capsys.readouterr().out)["media_id"]
+    command = [
+        "archive-import",
+        "--destination",
+        str(a),
+        "--media-id",
+        media_id,
+        "--source",
+        str(source),
+        "--target",
+        "Archives/Angelique/Documents",
+    ]
+    assert main(command) == 0
+    assert not (a / "Archives/Angelique/Documents/file").exists()
+    capsys.readouterr()
+    assert main([*command, "--execute"]) == 0
+    capsys.readouterr()
+    assert main(["archive-verify", "--destination", str(a), "--media-id", media_id]) == 0
+    capsys.readouterr()
+    replica = [
+        "archive-replicate",
+        "--source",
+        str(a),
+        "--source-media-id",
+        media_id,
+        "--destination",
+        str(b),
+    ]
+    assert main(replica) == 0
+    assert not list(b.iterdir())
+    capsys.readouterr()
+    assert main([*replica, "--execute"]) == 0
+    capsys.readouterr()
+    identity_b = json.loads((b / ".coldvault/media.json").read_bytes())["media_id"]
+    assert (
+        main(
+            [
+                "archive-verify",
+                "--destination",
+                str(b),
+                "--media-id",
+                identity_b,
+                "--manifest",
+                str(a / "Manifestes/manifeste.json"),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "archive-export",
+                "--destination",
+                str(b),
+                "--media-id",
+                identity_b,
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    script = Path(__file__).resolve().parents[1] / "tools/verify_manifest.py"
+    result = subprocess.run(
+        [sys.executable, "-I", str(script), str(a / "Manifestes/manifeste.json"), str(b)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    (b / "Archives/Angelique/Documents/file").write_bytes(b"broken")
+    assert main(["archive-verify", "--destination", str(b), "--media-id", identity_b]) == 1
+
+
+def test_cli_configurable_categories_and_mixed_selection(tmp_path, capsys):
+    disk = tmp_path / "A"
+    disk.mkdir()
+    assert (
+        main(
+            [
+                "archive-init",
+                "--destination",
+                str(disk),
+                "--category",
+                "Famille",
+                "--category",
+                "Enfants",
+            ]
+        )
+        == 0
+    )
+    media_id = json.loads(capsys.readouterr().out)["media_id"]
+    folder = tmp_path / "Photos"
+    folder.mkdir()
+    (folder / "photo").write_bytes(b"photo")
+    note = tmp_path / "note"
+    note.write_bytes(b"note")
+    assert (
+        main(
+            [
+                "archive-import",
+                "--destination",
+                str(disk),
+                "--media-id",
+                media_id,
+                "--item",
+                str(folder),
+                "--item",
+                str(note),
+                "--target",
+                "Archives/Enfants",
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    assert (disk / "Archives/Enfants/Photos/photo").read_bytes() == b"photo"
+    assert (disk / "Archives/Enfants/note").read_bytes() == b"note"
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "archive-categories",
+                "--destination",
+                str(disk),
+                "--media-id",
+                media_id,
+                "--category",
+                "Famille",
+                "--category",
+                "Enfants",
+                "--category",
+                "Projets",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["categories"] == ["Famille", "Enfants", "Projets"]
