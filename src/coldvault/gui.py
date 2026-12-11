@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -41,8 +42,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import archive
-from .browsers import FileBrowser, ImportWizard
+from . import archive, mutations
+from .browsers import DestinationPage, FileBrowser, ImportWizard
 from .control import Control, Progress
 from .errors import Cancelled, ColdVaultError
 from .io import Tree, signature
@@ -244,6 +245,9 @@ class PlanDialog(QDialog):
         labels = {
             "copy": "Copier",
             "reuse_after_hash": "Relu, conforme — conserver",
+            "relocate": "Réutiliser le fichier déplacé sur ce support",
+            "move_existing": "Déplacer le fichier existant",
+            "trash_existing": "Conserver l'ancien fichier dans la corbeille",
             "source_unavailable": "Source inaccessible ou version historique absente",
             "source_changed": "Source différente de la référence",
             "hash_mismatch": "SHA-256 différent",
@@ -282,7 +286,11 @@ class PlanDialog(QDialog):
         allowed = (
             plan["space_ok"]
             and not (set(plan["unexpected_files"]) - known_temps)
-            and all(a["action"] in {"copy", "reuse_after_hash"} for a in plan["actions"])
+            and all(
+                a["action"]
+                in {"copy", "reuse_after_hash", "relocate", "move_existing", "trash_existing"}
+                for a in plan["actions"]
+            )
         )
         self.execute_button.setEnabled(allowed and not plan["incomplete_operations"])
         self.resume.toggled.connect(
@@ -428,11 +436,102 @@ class ReportDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class MoveDialog(QDialog):
+    def __init__(self, parent, record, task, *, restoring=False):
+        super().__init__(parent)
+        self.setWindowTitle("Restaurer vers un dossier" if restoring else "Déplacer la sélection")
+        self.resize(780, 560)
+        layout = QVBoxLayout(self)
+        self.destination = DestinationPage(
+            record["destination"], record["media_id"], record["categories"], task=task
+        )
+        layout.addWidget(self.destination)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton("Annuler")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        self.move = QPushButton("Restaurer" if restoring else "Déplacer")
+        self.move.setDefault(True)
+        self.move.clicked.connect(self.accept)
+        buttons.addWidget(self.move)
+        layout.addLayout(buttons)
+        self.destination.completeChanged.connect(
+            lambda: self.move.setEnabled(self.destination.isComplete())
+        )
+
+    def target(self):
+        return self.destination.target()
+
+
+class TrashDialog(QDialog):
+    def __init__(self, parent, items):
+        super().__init__(parent)
+        self.items, self.elsewhere = items, False
+        self.setWindowTitle("Corbeille du disque")
+        self.resize(840, 500)
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            plain(
+                "Les éléments restent sur ce disque et occupent encore de l'espace. "
+                "Sélectionnez ceux à restaurer."
+            )
+        )
+        self.table = QTableWidget(len(items), 4)
+        self.table.setHorizontalHeaderLabels(
+            ["Ancien emplacement", "Fichiers", "Taille", "Supprimé le"]
+        )
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        for row, item in enumerate(items):
+            for col, value in enumerate(
+                (
+                    item.path.removeprefix("Archives/"),
+                    str(item.total_files),
+                    volume(item.total_bytes),
+                    item.deleted_utc,
+                )
+            ):
+                self.table.setItem(row, col, QTableWidgetItem(value))
+        self.table.setColumnWidth(0, 360)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table)
+        buttons = QHBoxLayout()
+        close = QPushButton("Fermer")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(close)
+        buttons.addStretch()
+        self.restore_elsewhere = QPushButton("Restaurer vers…")
+        self.restore_elsewhere.clicked.connect(self.choose_elsewhere)
+        buttons.addWidget(self.restore_elsewhere)
+        self.restore = QPushButton("Restaurer")
+        self.restore.clicked.connect(self.accept)
+        self.restore.setDefault(True)
+        buttons.addWidget(self.restore)
+        layout.addLayout(buttons)
+        self.table.itemSelectionChanged.connect(self.update_buttons)
+        self.update_buttons()
+
+    def selected_items(self):
+        return [self.items[index.row()] for index in self.table.selectionModel().selectedRows()]
+
+    def update_buttons(self):
+        enabled = bool(self.selected_items())
+        self.restore.setEnabled(enabled)
+        self.restore_elsewhere.setEnabled(enabled)
+
+    def choose_elsewhere(self):
+        self.elsewhere = True
+        self.accept()
+
+
 class Window(QMainWindow):
     def __init__(self, catalog):
         super().__init__()
         self.catalog, self.records = catalog, []
         self.busy, self.discovery = False, None
+        self.trash_action = None
         self.revision = 0
         self.setWindowTitle("ColdVault")
         self.resize(980, 720)
@@ -462,11 +561,26 @@ class Window(QMainWindow):
         layout.addWidget(self.list)
         content_header = QHBoxLayout()
         content_header.addWidget(plain("Contenu de l'archive"), 1)
+        self.move_button = QPushButton("Déplacer…")
+        self.move_button.clicked.connect(self.move_selected)
+        content_header.addWidget(self.move_button)
+        self.delete_button = QPushButton("Supprimer…")
+        self.delete_button.clicked.connect(self.delete_selected)
+        content_header.addWidget(self.delete_button)
+        self.trash_button = QPushButton("Corbeille…")
+        self.trash_button.clicked.connect(self.open_trash)
+        content_header.addWidget(self.trash_button)
+        self.resume_edit_button = QPushButton("Reprendre l'opération")
+        self.resume_edit_button.clicked.connect(self.resume_archive_mutation)
+        content_header.addWidget(self.resume_edit_button)
         self.categories_button = QPushButton("Catégories…")
         self.categories_button.clicked.connect(self.configure_selected_categories)
         content_header.addWidget(self.categories_button)
         layout.addLayout(content_header)
-        self.browser = FileBrowser(navigation=False)
+        self.browser = FileBrowser(navigation=False, multiple=True)
+        self.browser.selection_changed.connect(self.update_mutation_actions)
+        self.browser.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.browser.tree.customContextMenuRequested.connect(self.archive_context_menu)
         layout.addWidget(self.browser, 1)
         self.state = plain(
             "Créez une archive pour commencer. Les disques connus sont retrouvés automatiquement."
@@ -475,6 +589,8 @@ class Window(QMainWindow):
         menu = self.menuBar().addMenu("Archive")
         self.replication_action = menu.addAction("Créer / actualiser une copie…")
         self.replication_action.triggered.connect(self.replicate_progressive)
+        self.trash_action = menu.addAction("Corbeille du disque…")
+        self.trash_action.triggered.connect(self.open_trash)
         self.refresh()
         self.timer = QTimer(self)
         self.timer.setInterval(5000)
@@ -667,6 +783,7 @@ class Window(QMainWindow):
             button.setEnabled(available)
         self.categories_button.setEnabled(available)
         self.replication_action.setEnabled(available)
+        self.update_mutation_actions()
         if not available:
             self.browser.clear(
                 "Ce disque est déconnecté." if record else "Aucune archive sélectionnée."
@@ -690,7 +807,7 @@ class Window(QMainWindow):
             labels = {
                 "fully_verified": "Conforme au dernier contrôle complet",
                 "changed_since_verification": "Modifiée ou non conforme depuis le dernier contrôle",
-                "imports_verified_only": "Ajouts vérifiés · vérification complète à effectuer",
+                "imports_verified_only": "Opérations vérifiées · vérification complète à effectuer",
             }
             text = (
                 "Opération interrompue · reprise nécessaire"
@@ -710,6 +827,201 @@ class Window(QMainWindow):
                 button.setEnabled(False)
             self.categories_button.setEnabled(False)
             self.replication_action.setEnabled(False)
+            self.move_button.setEnabled(False)
+            self.delete_button.setEnabled(False)
+            self.trash_button.setEnabled(False)
+
+    def selected_archive_paths(self):
+        record = self.selected()
+        if record is None:
+            return []
+        root = Path(record["destination"]).resolve()
+        result = []
+        for path in self.browser.selected_paths():
+            try:
+                relative = path.relative_to(root).as_posix()
+            except ValueError:
+                return []
+            parts = relative.split("/")
+            if len(parts) < 3 or parts[0] != "Archives" or parts[1] not in record["categories"]:
+                return []
+            result.append(relative)
+        return result
+
+    def update_mutation_actions(self):
+        record = self.selected()
+        connected = bool(record and record.get("connected"))
+        pending = record.get("pending", []) if record else []
+        behind = bool(
+            record
+            and any(
+                r["archive_id"] == record["archive_id"] and r["generation"] > record["generation"]
+                for r in self.records
+            )
+        )
+        editable = connected and not pending and not behind
+        selected = bool(self.selected_archive_paths())
+        self.move_button.setEnabled(editable and selected)
+        self.delete_button.setEnabled(editable and selected)
+        self.trash_button.setEnabled(editable)
+        if self.trash_action is not None:
+            self.trash_action.setEnabled(editable)
+        self.categories_button.setEnabled(connected and not pending)
+        interrupted = bool(pending and pending[0].get("kind") == "edit")
+        self.resume_edit_button.setVisible(interrupted)
+        self.resume_edit_button.setEnabled(connected and interrupted)
+        if interrupted:
+            self.actions[1].setEnabled(False)
+            self.actions[2].setEnabled(False)
+
+    def archive_context_menu(self, point):
+        from PySide6.QtCore import QItemSelectionModel
+
+        view = self.browser.tree
+        index = view.indexAt(point)
+        if index.isValid():
+            if not view.selectionModel().isSelected(index):
+                view.selectionModel().setCurrentIndex(
+                    index.siblingAtColumn(0),
+                    QItemSelectionModel.SelectionFlag.ClearAndSelect
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
+        else:
+            view.clearSelection()
+        self.update_mutation_actions()
+        menu = QMenu(self)
+        for button, callback in (
+            (self.move_button, self.move_selected),
+            (self.delete_button, self.delete_selected),
+            (self.trash_button, self.open_trash),
+        ):
+            action = menu.addAction(button.text())
+            action.setEnabled(button.isEnabled())
+            action.triggered.connect(callback)
+        if self.resume_edit_button.isVisible():
+            menu.addAction("Reprendre l'opération").triggered.connect(self.resume_archive_mutation)
+        menu.exec(view.viewport().mapToGlobal(point))
+
+    def _after_mutation(self, record, manifest):
+        self.apply_disk(record["destination"], record["media_id"])
+        if manifest is not None:
+            self.browser.tree.clearSelection()
+            for change in manifest.changes:
+                if change.destination:
+                    self.browser.select_folder(Path(record["destination"]) / change.destination)
+                    break
+
+    def move_selected(self):
+        record, paths = self.selected(), self.selected_archive_paths()
+        if not record or not paths:
+            return
+        dialog = MoveDialog(self, record, self.task)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        target = dialog.target()
+
+        def job(control):
+            plan = mutations.plan_move(
+                record["destination"],
+                record["media_id"],
+                paths,
+                target,
+                expected_sha256=record["manifest_sha256"],
+                control=control,
+            )
+            return mutations.execute(
+                record["destination"], record["media_id"], plan, control=control
+            )
+
+        result = self.task("Déplacer et mettre à jour le manifeste", job)
+        self._after_mutation(record, result)
+
+    def delete_selected(self):
+        record, paths = self.selected(), self.selected_archive_paths()
+        if not record or not paths:
+            return
+        plan = self.task(
+            "Préparer la suppression",
+            lambda c: mutations.plan_delete(
+                record["destination"],
+                record["media_id"],
+                paths,
+                expected_sha256=record["manifest_sha256"],
+                control=c,
+            ),
+        )
+        if plan is None:
+            return
+        names = "\n".join(c.path.removeprefix("Archives/") for c in plan.candidate.changes)
+        if (
+            QMessageBox.question(
+                self,
+                "Déplacer dans la corbeille du disque",
+                f"{plan.total_files} fichiers · {volume(plan.total_bytes)}\n\n{names}\n\n"
+                "Ces éléments seront retirés de l'archive et de son manifeste courant. "
+                "Ils resteront récupérables dans la corbeille de ce disque.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        result = self.task(
+            "Mettre dans la corbeille et mettre à jour le manifeste",
+            lambda c: mutations.execute(record["destination"], record["media_id"], plan, control=c),
+        )
+        self._after_mutation(record, result)
+
+    def open_trash(self):
+        record = self.selected()
+        if record is None:
+            return
+        items = self.task(
+            "Lire la corbeille",
+            lambda _: mutations.trash_items(record["destination"], record["media_id"]),
+        )
+        if items is None:
+            return
+        if not items:
+            QMessageBox.information(self, "Corbeille", "La corbeille de ce disque est vide.")
+            return
+        dialog = TrashDialog(self, items)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.selected_items():
+            return
+        selected = dialog.selected_items()
+        target = None
+        if dialog.elsewhere:
+            folder = MoveDialog(self, record, self.task, restoring=True)
+            if folder.exec() != QDialog.DialogCode.Accepted:
+                return
+            target = folder.target()
+
+        def job(control):
+            plan = mutations.plan_restore(
+                record["destination"],
+                record["media_id"],
+                selected,
+                target_folder=target,
+                expected_sha256=record["manifest_sha256"],
+                control=control,
+            )
+            return mutations.execute(
+                record["destination"], record["media_id"], plan, control=control
+            )
+
+        result = self.task("Restaurer et mettre à jour le manifeste", job)
+        self._after_mutation(record, result)
+
+    def resume_archive_mutation(self):
+        record = self.selected()
+        if record is not None:
+            result = self.task(
+                "Reprendre la modification interrompue",
+                lambda c: mutations.execute(
+                    record["destination"], record["media_id"], resume=True, control=c
+                ),
+            )
+            self._after_mutation(record, result)
 
     def remember_disk(self, destination, media_id):
         record = self.disk_record(destination, media_id)
@@ -810,6 +1122,9 @@ class Window(QMainWindow):
         pending = state["pending"]
         message = None
         if pending:
+            if pending[0]["kind"] == "edit":
+                self.resume_archive_mutation()
+                return
             if pending[0]["kind"] == "categories":
                 result = self.task(
                     "Reprendre les catégories",

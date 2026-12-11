@@ -71,3 +71,15 @@ avec création explicite de dossiers vides. Les catégories sont configurables �
 création et extensibles ensuite, dans le manifeste. Les références antérieures
 sans champ categories conservent leurs octets canoniques et leur empreinte.
 La découverte des volumes est en lecture seule et ne calcule aucun SHA-256 de données.
+
+
+## Organisation contrôlée de l'archive
+
+Les opérations explicites de déplacement et de suppression étendent désormais
+le modèle additif : chaque nouvelle référence décrit ses changements, sans modifier
+les références historiques. `evolution.py` valide ces transitions et `mutations.py`
+orchestre les renommages exclusifs, la corbeille et les restaurations récupérables.
+Les anciens manifestes sans changements déclarés conservent leur empreinte.
+L'actualisation d'une copie suit uniquement la filiation commune ; les anciennes
+données de B sont conservées avant publication des nouvelles. Aucune suppression
+manuelle dans les sources ne déclenche ces opérations.

@@ -21,7 +21,7 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def portable_path(value: str) -> tuple[str, ...]:
+def portable_path(value: str, *, metadata: bool = False) -> tuple[str, ...]:
     if not isinstance(value, str) or not value:
         raise UnsafePath("Chemin relatif vide ou invalide")
     parts = value.split("/")
@@ -35,8 +35,9 @@ def portable_path(value: str) -> tuple[str, ...]:
         if len(part.encode("utf-16-le")) // 2 > 255 or len(part.encode("utf-8")) > 255:
             raise UnsafePath(f"Nom trop long : {value!r}")
     # Marge conservatrice pour les chemins Windows traditionnels ; préfixe absolu testé à la copie.
-    if len(value.encode("utf-16-le")) // 2 > 220:
-        raise UnsafePath(f"Chemin relatif trop long (limite conservatrice 220) : {value!r}")
+    limit = 256 if metadata else 220
+    if len(value.encode("utf-16-le")) // 2 > limit:
+        raise UnsafePath(f"Chemin relatif trop long (limite {limit}) : {value!r}")
     return tuple(parts)
 
 
@@ -102,6 +103,14 @@ class Entry:
 
 
 @dataclass(frozen=True)
+class Change:
+    kind: str
+    path: str
+    destination: str | None = None
+    reference_sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class Manifest:
     format_version: int
     archive_id: str
@@ -115,6 +124,7 @@ class Manifest:
     parent_sha256: str | None = None
     generation_id: str | None = None
     categories: tuple[str, ...] | None = None
+    changes: tuple[Change, ...] = ()
 
     @property
     def archive_categories(self) -> tuple[str, ...]:
@@ -148,6 +158,39 @@ class Manifest:
                 raise ValueError("generation_id est réservé au format 2")
             if self.format_version == 1 and self.categories is not None:
                 raise ValueError("categories est réservé au format 2")
+            if self.changes:
+                if self.format_version != 2 or self.generation == 1:
+                    raise ValueError("Changements réservés aux générations suivantes du format 2")
+                check_namespace([change.path for change in self.changes])
+                for change in self.changes:
+                    if change.kind not in {"move", "delete", "restore"}:
+                        raise ValueError("Type de changement inconnu")
+                    paths = [change.path]
+                    if change.kind == "delete":
+                        if change.destination is not None:
+                            raise ValueError("Une suppression n'a pas de destination")
+                    else:
+                        if not isinstance(change.destination, str):
+                            raise ValueError("Destination de changement requise")
+                        paths.append(change.destination)
+                    for path in paths:
+                        parts = portable_path(path)
+                        if (
+                            len(parts) < 3
+                            or parts[0] != "Archives"
+                            or parts[1] not in self.archive_categories
+                        ):
+                            raise ValueError("Les racines et catégories sont protégées")
+                    if change.kind == "restore":
+                        if not HEX.fullmatch(change.reference_sha256 or ""):
+                            raise ValueError("Référence de restauration requise")
+                    elif change.reference_sha256 is not None:
+                        raise ValueError("Référence réservée à la restauration")
+                    if change.kind == "move" and (
+                        change.destination == change.path
+                        or change.destination.startswith(change.path + "/")
+                    ):
+                        raise ValueError("Déplacement circulaire")
             for entry in self.files:
                 logical = portable_path(entry.logical_path)
                 portable_path(entry.path)
@@ -198,6 +241,8 @@ class Manifest:
             del value["generation_id"]  # Conserve exactement les empreintes des archives V1.
         if self.categories is None:
             del value["categories"]  # Conserve aussi les références V2 déjà publiées.
+        if not self.changes:
+            del value["changes"]
         return json_bytes(value)
 
     @property
@@ -218,6 +263,8 @@ class Manifest:
                 raise TypeError("Champ generation_id inconnu au format 1")
             if value.get("format_version") == 1 and "categories" in value:
                 raise TypeError("Champ categories inconnu au format 1")
+            if value.get("format_version") == 1 and "changes" in value:
+                raise TypeError("Champ changes inconnu au format 1")
             if not isinstance(value["files"], list) or not isinstance(value["roots"], list):
                 raise TypeError("files et roots doivent être des tableaux JSON")
             value["files"] = tuple(Entry(**entry) for entry in value["files"])
@@ -226,6 +273,10 @@ class Manifest:
                 if not isinstance(value["categories"], list):
                     raise TypeError("categories doit être un tableau JSON")
                 value["categories"] = tuple(value["categories"])
+            if "changes" in value:
+                if not isinstance(value["changes"], list):
+                    raise TypeError("changes doit être un tableau JSON")
+                value["changes"] = tuple(Change(**change) for change in value["changes"])
             result = cls(**value)
             result.validate()
             return result

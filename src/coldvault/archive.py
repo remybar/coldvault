@@ -1,7 +1,8 @@
 """Constitution progressive (format 2), sur les primitives de copie de la V1.
 
-Les données et les références historiques sont immuables. Seul le manifeste
-courant est remplacé, après journalisation et publication de l'historique.
+Les imports sont additifs ; les modifications explicites sont décrites dans
+la filiation. Les références historiques restent immuables. Le manifeste courant
+est remplacé après journalisation et publication de l'historique.
 """
 
 import shutil
@@ -22,6 +23,7 @@ from .engine import (
     verify,
 )
 from .errors import ColdVaultError, Conflict, UnsafePath
+from .evolution import validate_transition
 from .io import Tree, hash_file, media_lock
 from .manifest import (
     DEFAULT_CATEGORIES,
@@ -235,6 +237,7 @@ def _build_plan(tree, previous, media_id, target, files, directories, trees, con
         generation_id=str(uuid.uuid4()),
         created_utc=utc_now(),
         parent_sha256=previous.digest,
+        changes=(),
         files=tuple(sorted(entries, key=lambda e: e.path)),
         total_files=len(entries),
         total_bytes=sum(e.size for e in entries),
@@ -358,8 +361,10 @@ def plan_selection(
 
 
 def pending_operations(tree: Tree) -> list[dict]:
+    if not tree.exists(JOBS):
+        return []
     starts, finished = {}, set()
-    for path, info in tree.walk(only_roots={".coldvault"}):
+    for path, info in tree.walk(relative=JOBS):
         if not path.startswith(JOBS + "/") or not stat.S_ISREG(info.st_mode):
             continue
         if path.endswith(".start.json"):
@@ -387,8 +392,12 @@ def _begin(
     sources: dict | None = None,
     directories: tuple[str, ...] = (),
     identical_files: int = 0,
+    operation_id: str | None = None,
+    relocations: dict[str, str] | None = None,
+    restore_origins: dict[str, str] | None = None,
+    reconcile: dict[str, str | None] | None = None,
 ) -> dict:
-    operation_id = str(uuid.uuid4())
+    operation_id = operation_id or str(uuid.uuid4())
     candidate_path = f"{JOBS}/{operation_id}.candidate.json"
     tree.write_new(candidate_path, candidate.to_bytes())
     job = {
@@ -404,6 +413,9 @@ def _begin(
         "sources": sources,
         "directories": directories,
         "identical_files": identical_files,
+        "relocations": relocations,
+        "restore_origins": restore_origins,
+        "reconcile": reconcile,
     }
     tree.write_new(f"{JOBS}/{operation_id}.start.json", json_bytes(job))
     return job
@@ -527,7 +539,13 @@ def _finish(tree: Tree, job: dict, candidate: Manifest, report: Report | None = 
         f"{JOBS}/{job['operation_id']}.finish.json",
         json_bytes(
             {
-                "status": "import_verified" if not report else "replica_verified",
+                "status": (
+                    "replica_verified"
+                    if report
+                    else "edit_verified"
+                    if job["kind"] == "edit"
+                    else "import_verified"
+                ),
                 "manifest_sha256": candidate.digest,
                 "finished_utc": utc_now(),
             }
@@ -682,6 +700,7 @@ def configure_categories(
                 generation_id=str(uuid.uuid4()),
                 created_utc=utc_now(),
                 parent_sha256=previous.digest,
+                changes=(),
             )
             candidate.validate()
             job = _begin(tree, previous, candidate, media_id, [], kind="categories")
@@ -721,7 +740,8 @@ def create_folder(destination: Path | str, media_id: str, relative: str) -> None
 def _additive(previous: Manifest, candidate: Manifest) -> None:
     current = {e.path: e for e in candidate.files}
     if (
-        candidate.archive_id != previous.archive_id
+        candidate.changes
+        or candidate.archive_id != previous.archive_id
         or candidate.generation <= previous.generation
         or not set(previous.archive_categories).issubset(candidate.archive_categories)
         or any(current.get(e.path) != e for e in previous.files)
@@ -797,13 +817,13 @@ def _history(tree: Tree, manifest: Manifest) -> list[Manifest]:
     chain.sort(key=lambda m: m.generation)
     if len(chain) != manifest.generation or chain[-1].digest != manifest.digest:
         raise Conflict("Historique incomplet ou divergent")
+    references = {}
     for index, item in enumerate(chain):
         if item.generation != index + 1:
             raise Conflict("Historique discontinu")
         if index:
-            if item.parent_sha256 != chain[index - 1].digest:
-                raise Conflict("Filiation historique invalide")
-            _additive(chain[index - 1], item)
+            validate_transition(chain[index - 1], item, references)
+        references[item.digest] = item
     return chain
 
 
@@ -882,8 +902,6 @@ def replicate_archive(
                 raise Conflict(
                     "La destination appartient à une génération divergente ou plus récente"
                 )
-            if previous.digest != manifest.digest:
-                _additive(previous, manifest)
         if resume:
             job, candidate = _resume(tree, media["media_id"], "replication")
             if candidate.digest not in {m.digest for m in history}:
@@ -898,15 +916,17 @@ def replicate_archive(
                 raise Conflict("Le manifeste source a changé depuis le plan")
             if pending_operations(tree):
                 raise Conflict("Réplication interrompue : demander une reprise explicite")
-            expected = {e.path for e in manifest.files}
-            extras = [
-                p
-                for p, i in tree.walk(only_roots={"Archives"})
-                if stat.S_ISREG(i.st_mode) and p not in expected
-            ]
-            if extras:
-                raise Conflict(f"Fichiers inattendus sur la destination : {extras}")
-            _space(tree, sum(e.size for e in manifest.files if not tree.exists(e.path)))
+            from .mutations import replica_inventory
+
+            inventory = replica_inventory(tree, previous, manifest, history, control=control)
+            if inventory["unexpected_files"]:
+                raise Conflict(
+                    f"Fichiers inattendus sur la destination : {inventory['unexpected_files']}"
+                )
+            allowed = {"copy", "reuse_after_hash", "relocate", "move_existing", "trash_existing"}
+            if any(a["action"] not in allowed for a in inventory["actions"]):
+                raise Conflict("Copie existante altérée ou incomplète ; aucun écrasement")
+            _space(tree, inventory["copy_bytes"])
             job = _begin(
                 tree,
                 previous,
@@ -914,7 +934,11 @@ def replicate_archive(
                 media["media_id"],
                 [e.path for e in manifest.files],
                 kind="replication",
+                reconcile=inventory["reconcile"],
             )
+        from .mutations import apply_replica_changes
+
+        apply_replica_changes(tree, previous, manifest, history, job, control)
         _structure(tree, manifest.archive_categories)
         completed = 0
         for entry in manifest.files:
@@ -987,23 +1011,16 @@ def plan_replication(
                 manifest = candidate
         elif list(tree.walk(skip_roots=SYSTEM_NAMES)):
             raise Conflict("Destination non vide : fournir son identifiant de support")
-        actions, size = [], 0
-        for entry in manifest.files:
-            control.checkpoint()
-            result = _inspect(tree, entry, control)
-            action = {"verified": "reuse_after_hash", "missing": "copy"}.get(
-                result.status, result.status
-            )
-            if action == "copy":
-                size += entry.size
-            actions.append({"path": entry.path, "action": action, "detail": result.detail})
-        expected = {e.path for e in manifest.files}
-        known_temporaries = {p for job in pending for p in job.get("temporaries", {}).values()}
-        extras = [
-            p
-            for p, i in tree.walk(only_roots={"Archives"})
-            if stat.S_ISREG(i.st_mode) and p not in expected and p not in known_temporaries
-        ]
+        from .mutations import replica_inventory
+
+        inventory = replica_inventory(
+            tree, previous, manifest, history, job=pending[0] if pending else None, control=control
+        )
+        actions, size, extras = (
+            inventory["actions"],
+            inventory["copy_bytes"],
+            inventory["unexpected_files"],
+        )
         free = shutil.disk_usage(tree.root).free
         reserve = max(16 * 1024 * 1024, size // 100)
         return {
@@ -1015,6 +1032,7 @@ def plan_replication(
             "total_files": manifest.total_files,
             "total_bytes": manifest.total_bytes,
             "copy_bytes": size,
+            "reconcile": inventory["reconcile"],
             "free_bytes": free,
             "reserve_bytes": reserve,
             "space_ok": free >= size + reserve,

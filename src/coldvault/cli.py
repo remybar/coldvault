@@ -8,7 +8,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from . import archive
+from . import archive, mutations
 from .control import Control, Progress
 from .engine import (
     copy_archive,
@@ -214,13 +214,22 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
         elif args.command == "archive-resume":
-            manifest = archive.import_files(
-                args.destination,
-                args.media_id,
-                resume_source=args.source,
-                resume=True,
-                control=control,
-            )
+            from .io import Tree
+
+            with Tree(args.destination) as tree:
+                pending = archive.pending_operations(tree)
+            if pending and pending[0].get("kind") == "edit":
+                manifest = mutations.execute(
+                    args.destination, args.media_id, resume=True, control=control
+                )
+            else:
+                manifest = archive.import_files(
+                    args.destination,
+                    args.media_id,
+                    resume_source=args.source,
+                    resume=True,
+                    control=control,
+                )
             print(json.dumps({"generation": manifest.generation, "sha256": manifest.digest}))
         elif args.command == "archive-verify":
             report = archive.verify_archive(

@@ -12,7 +12,8 @@ propriétaire n'est nécessaire pour lire les données.
 
 Sur macOS, ouvrir `dist/ColdVault.app` après sa construction.
 L'accueil présente chaque disque par son **nom de volume, son nombre de fichiers
-et sa taille**, puis un explorateur en lecture seule du contenu de `Archives`.
+et sa taille**, puis l'arborescence du contenu de `Archives`. Les modifications
+passent par les actions contrôlées de ColdVault, sans édition directe des fichiers.
 Les disques connectés ayant une archive à leur racine sont retrouvés automatiquement,
 ainsi que les dossiers locaux déjà utilisés. Les identifiants restent internes.
 
@@ -56,6 +57,39 @@ journalisé avec les sources sélectionnées précédemment. Ces sources doivent
 accessibles. Aucun fichier partiel n'est déclaré archivé ; le dernier manifeste
 publié reste la référence. Les temporaires résiduels ne sont jamais effacés automatiquement.
 
+## Déplacer, supprimer et restaurer
+
+Dans l'arborescence principale, sélectionner des fichiers ou dossiers (Cmd/Ctrl ou
+Maj pour une sélection multiple), puis utiliser **Déplacer…** ou **Supprimer…**.
+Ces actions sont également accessibles au clic droit. Les catégories elles-mêmes
+sont protégées ; sélectionner leur contenu pour l'organiser.
+
+**Déplacer…** ouvre l'arborescence de destination, avec choix de catégorie et
+création de sous-dossiers. Les dossiers sélectionnés gardent leur nom. Un chemin
+déjà présent, une destination à l'intérieur du dossier déplacé ou une collision
+de noms bloque l'opération : aucun remplacement ni fusion silencieuse.
+
+**Supprimer…** demande confirmation puis déplace la sélection dans la corbeille du
+support. Ce n'est pas un effacement définitif : ces données occupent encore de
+l'espace, mais disparaissent du contenu actif et du manifeste courant.
+**Corbeille…** permet de restaurer la sélection à son emplacement d'origine ou via
+**Restaurer vers…** dans un autre dossier. Un existant n'est jamais écrasé.
+La corbeille est propre à chaque disque et ne dépend pas des sources originales.
+
+Chaque opération réussie publie automatiquement une nouvelle génération du
+manifeste et conserve les anciennes références. Les fichiers concernés sont relus
+et comparés à leurs empreintes déjà enregistrées ; les fichiers sans rapport avec
+l'opération ne sont pas recalculés. L'archive est alors modifiée depuis son dernier
+contrôle complet. Un fichier inconnu, manquant ou altéré bloque son déplacement
+ou sa suppression contrôlée : vérifier l'archive pour examiner la différence.
+
+Une interruption conserve le journal et les données, qui peuvent déjà se trouver
+à leur nouvel emplacement alors que l'ancien manifeste reste la référence.
+Le bouton **Reprendre l'opération** termine la modification avant les autres
+écritures. Une interruption après publication reprend la même génération, sans
+créer une seconde modification. L'ancienne référence ne garantit pas que tous les
+anciens chemins sont encore accessibles pendant une opération en attente.
+
 ## Seconde copie
 
 La fonction **Archive → Créer / actualiser une copie…** reste disponible dans le
@@ -64,6 +98,11 @@ puis B vide. B reçoit sa propre identité et la même référence de données.
 Sur une copie déjà associée, seuls les fichiers absents sont copiés ; les fichiers
 présents sont relus. Une reprise nécessite la case explicite dans le récapitulatif.
 Une copie corrompue est signalée, jamais écrasée automatiquement.
+Les changements contrôlés de A sont suivis lors de l'actualisation : les fichiers
+déplacés sont réutilisés sur B lorsque leur filiation le permet, et les anciens
+fichiers retirés ou remplacés sont conservés dans la corbeille de B. Seule une
+filiation commune validée autorise ces changements ; des fichiers inattendus sur B
+ou une branche divergente bloquent la copie. Le plan annonce ces actions avant exécution.
 
 Après écriture réelle sur HDD, éjecter proprement, débrancher puis reconnecter et
 refaire une vérification complète. Un contrôle immédiat ne prouve pas une persistance
@@ -148,5 +187,7 @@ format 1 restent disponibles ; aucun outil V1 n'est présenté dans l'interface.
 Les empreintes SHA-256 détectent les erreurs, sans constituer des signatures.
 Conserver une référence indépendante. Le marqueur UUID distingue les supports
 initialisés séparément, sans être une attestation matérielle. L'application refuse
-liens et chemins non portables, conserve les sources et n'effectue aucune suppression
-ou réparation automatique des données archivées.
+liens et chemins non portables, conserve les sources originales et n'efface jamais
+définitivement les données archivées. Les changements de chemins et de référence
+exigent une action utilisateur explicite ou la réplication de changements déclarés.
+Aucune réparation automatique ni adoption de fichiers inattendus n'est effectuée.

@@ -39,7 +39,7 @@ les noms simples autorisés sous `Archives`. Ils sont configurables, uniques sel
 les règles de casse et Unicode du format. En l'absence de ce champ (anciennes
 références V2), les catégories sont Famille, Remy, Angelique ; les octets canoniques
 de ces références restent inchangés. `revision` indique
-la génération d'ajout. Les entrées antérieures restent strictement identiques.
+la génération d'ajout. Les entrées antérieures restent identiques hors changements explicitement déclarés.
 `mtime_ns` reste indicatif et ne remplace jamais une lecture SHA-256.
 
 L'interface importe une sélection de fichiers et dossiers : un dossier sélectionné
@@ -147,3 +147,65 @@ Cette référence est comparée à celle du support ; aucune génération n'est 
 sans installation de ColdVault. Sans référence externe, la référence courante et
 sa copie historique sont utilisées, avec leur limite commune face à une altération
 simultanée. Les empreintes détectent les erreurs ; elles ne sont pas des signatures.
+
+
+## Changements contrôlés et corbeille
+
+Un champ facultatif `changes` décrit uniquement les modifications de cette
+génération. Lorsqu'il est vide, le champ est omis pour conserver les octets
+canoniques des générations existantes. Chaque élément contient :
+
+| Champ | Signification |
+| --- | --- |
+| `kind` | `move`, `delete` ou `restore` |
+| `path` | Ancien chemin relatif, sous une catégorie d'Archives |
+| `destination` | Nouveau chemin pour move/restore, null pour delete |
+| `reference_sha256` | Empreinte d'une référence historique pour restore, null sinon |
+
+Une génération sans changements déclarés doit conserver les anciennes entrées.
+Une génération de modification doit correspondre exactement à l'application de
+ses changements à son parent, sans nouvelles empreintes inventées. Un déplacement
+change `path` et `logical_path`, en conservant taille, empreinte et génération
+d'import `revision`. Une suppression retire les entrées concernées du manifeste
+courant. Une restauration utilise les entrées de la référence historique indiquée,
+avec relecture réelle des données avant publication. Les imports et configurations
+ultérieurs ne répètent pas les changements de leur parent.
+
+Les catégories ne sont ni déplacées ni supprimées par ces opérations. Les sélections
+ancêtre/enfant sont regroupées ; les collisions de noms et destinations existantes
+sont bloquées, y compris si le contenu semble identique. Un fichier non référencé,
+manquant ou altéré n'est pas adopté comme nouvelle référence par une modification.
+
+Les données retirées sont conservées dans `.coldvault/trash/`. Chaque racine retirée
+est nommée par les 30 premiers chiffres hexadécimaux du SHA-256 UTF-8 de
+`operation_id + "\0" + chemin_logique`. Un conflit éventuel de clé bloque le
+renommage sans remplacement. Ces clés courtes évitent d'allonger les noms des données.
+Les correspondances explicites sont dans `relocations` du journal `.start.json` ;
+les tailles et empreintes d'origine restent dans le manifeste `base_sha256`.
+Les fichiers restent ordinaires, sans conteneur ni chiffrement. Un dossier entier
+conserve son contenu et ses sous-dossiers vides. Les chemins internes à la corbeille
+peuvent atteindre 256 unités UTF-16 ; la limite de 220 des chemins de données ne
+change pas. La limite absolue Windows est contrôlée avant déplacement.
+
+Les opérations `kind=edit` utilisent le journal existant, un manifeste candidat et
+les renommages exclusifs du moteur. Le journal décrit les seuls chemins physiques
+autorisés ; la reprise les reconstruit depuis les changements et refuse une
+correspondance altérée. La publication du manifeste courant intervient après
+contrôle de tous les éléments déplacés, supprimés ou restaurés. Les autres écritures
+restent bloquées tant que l'opération est en attente. L'historique conserve les
+anciennes références, sans prétendre conserver chaque ancien chemin physique.
+
+La corbeille n'est pas une catégorie de données actives : elle n'entre ni dans les
+totaux du manifeste courant ni dans sa vérification complète. Ses données sont
+contrôlées contre leur référence d'origine au moment de la restauration. Elles
+restent sur le support et consomment de l'espace. Aucun vidage définitif n'est
+fourni par cette version.
+
+L'actualisation d'une copie suit les changements déclarés à travers l'historique
+commun. Elle conserve d'abord les anciennes données de B dans sa propre corbeille,
+puis réutilise les déplacements démontrés par la filiation et copie les fichiers
+absents. Le contrôle final de B précède la publication de la référence cible. Un
+état intermédiaire journalisé distingue la mise à l'abri des anciens chemins de
+la publication des nouveaux, y compris lors de reprises. Un fichier supplémentaire
+sans origine connue ou une ancienne donnée corrompue ne sont jamais retirés
+silencieusement pour rendre la copie conforme.

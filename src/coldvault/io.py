@@ -72,7 +72,10 @@ class Tree:
 
     @contextlib.contextmanager
     def parent(self, relative: str, create: bool = False):
-        parts = portable_path(relative)
+        parts = portable_path(
+            relative,
+            metadata=isinstance(relative, str) and relative.startswith(".coldvault/trash/"),
+        )
         if POSIX:
             descriptor = os.dup(self.fd)
             try:
@@ -148,6 +151,7 @@ class Tree:
         skip_metadata: bool = False,
         only_roots: set[str] | None = None,
         skip_roots: set[str] | None = None,
+        relative: str | None = None,
     ) -> Iterator[tuple[str, os.stat_result]]:
         def visit(base, prefix):
             with os.scandir(base) as listing:
@@ -178,7 +182,13 @@ class Tree:
                 else:
                     raise UnsafePath(f"Fichier spécial interdit : {relative}")
 
-        yield from visit(self.fd if POSIX else self.root, "")
+        if relative is None:
+            yield from visit(self.fd if POSIX else self.root, "")
+        else:
+            if not stat.S_ISDIR(self.stat(relative).st_mode):
+                raise UnsafePath("Le sous-arbre demandé n'est pas un dossier")
+            with self.parent(relative + "/placeholder") as (descriptor, _):
+                yield from visit(descriptor if POSIX else self.root / relative, relative)
 
     def sync_parent(self, relative: str) -> bool:
         if not POSIX:

@@ -461,3 +461,107 @@ def test_direct_import_summary_counts_identical_files_and_blocks_conflicts(
     assert (disk / archive.CURRENT).read_bytes() == before
     assert (disk / "Archives/Famille/file-0.txt").read_text() == "content 0"
     window.close()
+
+
+def test_archive_tree_move_delete_and_restore_update_manifest(app, tmp_path, monkeypatch):
+    from coldvault import archive, gui
+
+    disk, source = tmp_path / "A", tmp_path / "source"
+    disk.mkdir()
+    (source / "Photos").mkdir(parents=True)
+    (source / "Photos/photo").write_bytes(b"picture")
+    _, media = archive.initialize_archive(disk, "A", "A")
+    archive.import_files(
+        disk,
+        media["media_id"],
+        archive.plan_import(disk, media["media_id"], source, "Archives/Famille"),
+    )
+    window = Window(Catalog(tmp_path / "cache"))
+    window.records = [Window.disk_record(disk, media["media_id"])]
+    window.refresh()
+    failures, confirmations = [], []
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: failures.append(a[2]))
+    monkeypatch.setattr(gui.QMessageBox, "information", lambda *a: None)
+    monkeypatch.setattr(
+        gui.QMessageBox,
+        "question",
+        lambda *a: (confirmations.append(a[2]), gui.QMessageBox.StandardButton.Yes)[1],
+    )
+    move_type, trash_type = gui.MoveDialog, gui.TrashDialog
+
+    def move(parent, record, task, **kwargs):
+        dialog = move_type(parent, record, task, **kwargs)
+        dialog.destination.category.setCurrentText("Remy")
+        dialog.exec = lambda: QDialog.DialogCode.Accepted
+        return dialog
+
+    def trash(parent, items):
+        dialog = trash_type(parent, items)
+        assert not dialog.restore.isEnabled()
+        dialog.table.selectRow(0)
+        assert dialog.restore.isEnabled()
+        dialog.exec = lambda: QDialog.DialogCode.Accepted
+        return dialog
+
+    monkeypatch.setattr(gui, "MoveDialog", move)
+    monkeypatch.setattr(gui, "TrashDialog", trash)
+    select_paths(app, window.browser, [disk / "Archives/Famille"])
+    assert not window.move_button.isEnabled() and not window.delete_button.isEnabled()
+    select_paths(app, window.browser, [disk / "Archives/Famille/Photos"])
+    assert window.move_button.isEnabled() and window.delete_button.isEnabled()
+    window.move_selected()
+    assert not failures
+    assert (disk / "Archives/Remy/Photos/photo").read_bytes() == b"picture"
+    assert window.records[0]["generation"] == 3
+    select_paths(app, window.browser, [disk / "Archives/Remy/Photos"])
+    window.delete_selected()
+    assert not failures and confirmations
+    assert "récupérables" in confirmations[-1]
+    assert not (disk / "Archives/Remy/Photos").exists()
+    assert window.records[0]["total_files"] == 0
+    window.open_trash()
+    assert not failures
+    assert (disk / "Archives/Remy/Photos/photo").read_bytes() == b"picture"
+    assert window.records[0]["total_files"] == 1
+    assert window.records[0]["generation"] == 5
+    assert archive.verify_archive(disk, media["media_id"]).ok
+    window.close()
+
+
+def test_delete_cancel_and_resume_interrupted_edit(app, tmp_path, monkeypatch):
+    from coldvault import archive, gui, mutations
+    from coldvault.control import Control
+    from coldvault.errors import Cancelled
+
+    disk = tmp_path / "A"
+    disk.mkdir()
+    source = tmp_path / "note"
+    source.write_bytes(b"note")
+    _, media = archive.initialize_archive(disk, "A", "A")
+    archive.import_files(
+        disk,
+        media["media_id"],
+        archive.plan_selection(disk, media["media_id"], [source], "Archives/Famille"),
+    )
+    before = (disk / archive.CURRENT).read_bytes()
+    window = Window(Catalog(tmp_path / "cache"))
+    window.records = [Window.disk_record(disk, media["media_id"])]
+    window.refresh()
+    monkeypatch.setattr(gui.QMessageBox, "question", lambda *a: gui.QMessageBox.StandardButton.No)
+    select_paths(app, window.browser, [disk / "Archives/Famille/note"])
+    window.delete_selected()
+    assert (disk / archive.CURRENT).read_bytes() == before
+    plan = mutations.plan_delete(disk, media["media_id"], ["Archives/Famille/note"])
+    control = Control()
+    control.callback = lambda event: control.cancel() if event.phase == "déplacement" else None
+    with pytest.raises(Cancelled):
+        mutations.execute(disk, media["media_id"], plan, control=control)
+    window.apply_disk(disk, media["media_id"])
+    assert not window.resume_edit_button.isHidden()
+    assert not window.actions[1].isEnabled() and not window.actions[2].isEnabled()
+    assert not window.delete_button.isEnabled()
+    window.resume_archive_mutation()
+    assert window.records[0]["total_files"] == 0
+    assert window.resume_edit_button.isHidden()
+    assert archive.verify_archive(disk, media["media_id"]).ok
+    window.close()
